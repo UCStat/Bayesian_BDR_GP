@@ -1,8 +1,7 @@
-numpy>=1.20.0
-pyDOE>=0.3.8
-scipy>=1.7.0
-
-# Optional dependencies for covariance kernel and sampling modules
-# tensorflow>=2.8.0  # Uncomment for TensorFlow-based gradient computation
-# matplotlib>=3.3.0  # For visualization examples
-
+numpy>=1.20
+scipy>=1.7
+pandas
+matplotlib
+pyDOE
+threadpoolctl
+rpy2

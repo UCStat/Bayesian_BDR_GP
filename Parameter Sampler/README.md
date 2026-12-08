@@ -1,304 +1,54 @@
-# Parameter Sampler Module
+# Parameter updates
 
-This module implements MCMC sampling functions for all parameters in Bayesian Dimensionality Reduction models, supporting both D=1 and D>1 cases, as well as multi-layer models.
+Configure updates in [bdr_settings.py](../bdr_settings.py).
 
-## Contents
+| Parameter | Active implementation | User choices |
+| --- | --- | --- |
+| W, D=1 | `sample_W_HMC_stiefel` in `parameter_sampler_D1.py`, using sphere rotations. | `HMC_STEP_SIZE`, `HMC_STEPS`, `HMC_SAMPLES`, `USE_TF_GRADIENTS`. |
+| W, D>1 | `sample_W_HMC_stiefel` in `parameter_sampler_Dgeneral.py`, using Cayley updates and QR. | The same HMC settings. |
+| Lambda | `lambda_sampler_backend.py` calls `lambda_slice_sampling.py`. Coordinate-wise slice sampling uses the Laplace normalizer. | Slice width/limits and Gamma shape/rate; no sampler-selection setting is needed. |
+| M and V | Matrix-von-Mises-Fisher updates in the dimension-specific sampler files. | `MV_SAMPLER = "rstiefel"` or `"python"`. |
+| Q, two layers | `two_layer_q_ess.py`. | Q initialization and latent GP hyperparameters. |
+| Q and R, three layers | `three_layer_qr_ess.py`. | Q/R initialization and latent GP hyperparameters. |
 
-- `parameter_sampler_D1.py` - Sampling for D=1 (single dimension)
-- `parameter_sampler_Dgeneral.py` - Sampling for D>1 (multi-dimensional)
-- `__init__.py` - Package initialization
+Q/R use elliptical slice sampling. The Gibbs runners call the dimension-specific W routines listed above.
 
-## Available Samplers
+### Tuning and backends
 
-### D=1 Case
+| Setting | Accepted value |
+| --- | --- |
+| `HMC_STEP_SIZE` | Positive step size. |
+| `HMC_STEPS` | Positive integer leapfrog-step count. |
+| `HMC_SAMPLES` | Positive integer transition count, including rejections; the Gibbs sampler uses the last returned W state. |
+| `USE_TF_GRADIENTS` | `False` for NumPy; `True` requests TensorFlow when available. |
+| `LAMBDA_SLICE_WIDTH` | Positive initial bracket width. |
+| `LAMBDA_SLICE_MAX_STEPS_OUT` | Integer at least 1. |
+| `LAMBDA_SLICE_MAX_SHRINK` | Integer at least 1; reaching the cap raises an error. |
+| `LAMBDA_GAMMA_SHAPE`, `LAMBDA_GAMMA_RATE` | Positive Gamma prior shape and rate. |
+| `RSTIEFEL_RSCOL` | `None` to use R's default, or a positive column-update count for the R Gibbs backend. |
 
-```python
-from parameter_sampler_D1 import (
-    # Hyperparameters
-    sample_tau2,           # Observation noise (Gibbs)
-    sample_g,              # Nugget (Metropolis-Hastings)
-    sample_theta_D,        # Lengthscale (Metropolis-Hastings)
-    
-    # MLE alternatives
-    estimate_tau2_MLE,
-    estimate_g_MLE,
-    estimate_theta_D_MLE,
-    
-    # Projection matrix and priors
-    sample_W_HMC_stiefel,  # Projection matrix (HMC on Stiefel)
-    sample_M,              # Prior mean for W
-    sample_V,              # Prior variance for W
-    sample_Lambda_elliptical_slice,  # Concentration matrix (ESS)
-    
-    # Latent variables (multi-layer)
-    sample_Q_2layer_ESS,   # Q for 2-layer (ESS)
-    sample_R_3layer_ESS,   # R for 3-layer (ESS)
-    sample_Q_3layer_ESS,   # Q for 3-layer (ESS)
-    
-    # Kernel factory
-    get_kernel_instance
-)
-```
+Each HMC transition makes one proposal and applies the Metropolis acceptance rule in log space. Rejected proposals retain the current W and count toward `HMC_SAMPLES`; there is no retry-until-acceptance loop. Nonfinite energy differences are rejected.
 
-### D>1 Case
+The Gibbs timing wrapper records each HMC decision and the Metropolis decisions for g and theta. Parameter summary tables report their acceptance percentages over retained sampling iterations. Direct Gibbs draws and slice/ESS updates have `N/A` in that column.
 
-```python
-from parameter_sampler_Dgeneral import (
-    # Same interface as D=1, but handles vectors
-    sample_tau2,           # Returns scalar
-    sample_g,              # Returns scalar
-    sample_theta_D,        # Returns vector (D,)
-    
-    # MLE alternatives
-    estimate_tau2_MLE,
-    estimate_g_MLE,
-    estimate_theta_D_MLE,
-    
-    # Projection matrix and priors
-    sample_W_HMC_stiefel,  # HMC for matrix W (p×D)
-    sample_M, sample_V, sample_Lambda_elliptical_slice,
-    
-    # Latent variables (multi-layer)
-    sample_Q_2layer_ESS,   # Q for 2-layer (ESS, dimension-wise)
-    sample_R_3layer_ESS,   # R for 3-layer (ESS, dimension-wise)
-    sample_Q_3layer_ESS,   # Q for 3-layer (ESS, dimension-wise)
-    
-    # Kernel factory
-    get_kernel_instance
-)
-```
+Lambda starts and samples must satisfy `lambda_1 > ... > lambda_D > 0`. Supply a length-D vector or a diagonal D-by-D matrix.
 
-## Key Functions
+The R backend calls `rstiefel::rmf.matrix.gibbs`; one-column draws use `rstiefel::rmf.matrix`. Automatic full-model initialization also uses R/rstiefel when subsequent M/V updates use the Python backend. Install R, `rpy2`, and `rstiefel` as described in the [setup guide](../README.md#setup).
 
-### 1. Observation Noise (τ²)
+### Initial values and priors
 
-**Gibbs Sampling:**
-```python
-tau2_new = sample_tau2(
-    Y, Z, g, theta_D,
-    alpha1=1.0,      # Inverse Gamma shape
-    alpha2=1000.0,   # Inverse Gamma rate
-    kernel_type='isotropic_squared_exponential'
-)
-```
-- Prior: InvGamma(α₁, α₂)
-- Returns: Scalar τ²
-- Posterior: Conjugate update
+Set `TAU2_Y_INIT`, `G_Y_INIT`, `THETA_Y_INIT`, and corresponding Q/R values in `bdr_settings.py`. Variances and lengthscales must be positive. Sampled nuggets must be positive; fixed latent nuggets may be zero when `SAMPLE_G_Q` or `SAMPLE_G_R` is `False`.
 
-**MLE:**
-```python
-tau2_mle = estimate_tau2_MLE(
-    Y, Z, g, theta_D,
-    kernel_type='isotropic_squared_exponential'
-)
-```
+`TAU2_ALPHA1`/`TAU2_ALPHA2` supply inverse-Gamma shape/scale. `GAMMA_SHAPE` supplies the nugget/lengthscale Gamma shape. Rates are set by `GAMMA_RATE_G_AND_THETA_Y`, `GAMMA_RATE_THETA_Q`, and `GAMMA_RATE_THETA_R`.
 
-### 2. Nugget (g)
+For model-specific starts, edit `INITIAL_VALUES_BY_MODEL[(layer, D)]`. A `None` entry uses the automatic start. Here p is the original input-column count and `n_train` is the training-row count:
 
-**Metropolis-Hastings:**
-```python
-g_new = sample_g(
-    g_current, Y, Z, tau2, theta_D,
-    beta1=0.01,      # Gamma shape
-    beta2=0.005,     # Gamma rate
-    l=1.0,           # MH proposal lower bound
-    u=2.0,           # MH proposal upper bound
-    kernel_type='isotropic_squared_exponential'
-)
-```
-- Prior: Gamma(β₁, β₂)
-- Proposal: U[g·l/u, g·u/l]
-- Returns: Scalar g
+| Profile key | Required shape |
+| --- | --- |
+| `W_init`, `M_init` | `(p, D)`, with orthonormal columns. |
+| `V_init` | `(D, D)`, orthogonal. |
+| `Lambda_init` | `(D,)` or diagonal `(D, D)`, positive and decreasing. |
+| `Q_init` | `(n_train, D)`, for layers 2/3. |
+| `R_init` | `(n_train, D)`, for layer 3. |
 
-**MLE:**
-```python
-g_mle = estimate_g_MLE(
-    Y, Z, theta_D, tau2,
-    n_grid=20,      # Grid search points
-    kernel_type='isotropic_squared_exponential'
-)
-```
-
-### 3. Lengthscale (θ)
-
-**Metropolis-Hastings:**
-```python
-# D=1: Returns scalar
-theta_new = sample_theta_D(
-    theta_current, Y, Z, tau2, g,
-    gamma1=1.5,     # Gamma shape (3/2)
-    gamma2=3.9,     # Gamma rate
-    l=1.0, u=2.0,
-    kernel_type='isotropic_squared_exponential'
-)
-
-# D>1: Returns vector (D,)
-# For separable kernels, samples dimension-wise
-theta_new = sample_theta_D_Dgen(
-    theta_current, Y, Z, W, tau2, g,
-    gamma1=1.5, gamma2=3.9,
-    l=1.0, u=2.0,
-    kernel_type='separable_squared_exponential'
-)
-```
-- Prior: Gamma(γ₁, γ₂)
-- For separable kernels (D>1): Loops over dimensions
-- Returns: Scalar (D=1) or vector (D>1)
-
-**MLE:**
-```python
-# D=1
-theta_mle = estimate_theta_D_MLE(Y, Z, g, tau2, kernel_type='...')
-
-# D>1: Returns vector
-theta_mle = estimate_theta_D_MLE_Dgen(Y, Z, W, g, tau2, kernel_type='...')
-```
-
-### 4. Projection Matrix (W)
-
-**HMC on Stiefel Manifold:**
-```python
-W_new = sample_W_HMC_stiefel(
-    Y, X, W_current,
-    layer=1,
-    tau2_y=tau2, theta_D_y=theta_D, g_y=g,
-    F_Wprior=F_Wprior,
-    use_tf=False,       # Use TensorFlow for gradients?
-    T_step=17,          # Leapfrog steps
-    eps=0.001           # Step size
-)
-```
-- Required layer-specific arguments:
-  - `layer=1`: `tau2_y`, `theta_D_y`, `g_y`
-  - `layer=2`: plus `tau2_q`, `theta_D_q`, `g_q`, and `Q`
-  - `layer=3`: plus `tau2_r`, `theta_D_r`, `g_r`, and `R`
-- Constraint: W ∈ St(p, D) (Stiefel manifold)
-- Sampler: HMC with geodesic flows
-- Uses Cayley transform for manifold constraint
-- Gradient options: NumPy analytical or TensorFlow automatic
-
-### 5. Prior Parameters (M, V, Λ)
-
-**M (Prior Mean):**
-```python
-M_new = sample_M(
-    W, Lambda, V, p,
-    prior_M=prior_M,
-    M_prev=M_current,
-    mv_sampler="python",   # or "rstiefel"
-)
-```
-- Conjugate matrix-von-Mises-Fisher Gibbs update
-- Returns: (p, D) matrix
-- `mv_sampler="rstiefel"` calls `rstiefel::rmf.matrix.gibbs(M, X)` through
-  `rpy2`; R, `rpy2`, and the R package `rstiefel` must be installed.
-
-**V (Prior Variance):**
-```python
-V_new = sample_V(
-    W, Lambda, M_current, D,
-    prior_V=prior_V,
-    V_prev=V_current,
-    mv_sampler="python",   # or "rstiefel"
-)
-```
-- Conjugate matrix-von-Mises-Fisher Gibbs update
-- Returns: (D, D) orthonormal matrix
-
-**Λ (Concentration Matrix):**
-```python
-Lambda_new = sample_Lambda_elliptical_slice(
-    Lambda_current, M, W, V,
-    nu=10.0,           # Prior parameter
-    epsilon=2.0,      # Positivity constraint
-    max_iter=1000     # Maximum ESS iterations
-)
-```
-- Elliptical Slice Sampling (ESS)
-- For D>1: Ensures strict descending order of diagonal values
-- Returns: (D, D) matrix
-
-### 6. Latent Variables (Multi-Layer Models)
-
-**Q for 2-Layer:**
-```python
-# D=1
-Q_new = sample_Q_2layer_ESS(
-    Y, Q_current, Z, g_y, theta_y, theta_q, g_q, tau2,
-    kernel_type='isotropic_squared_exponential'
-)
-
-# D>1: Dimension-wise ESS
-Q_new = sample_Q_2layer_ESS_Dgen(
-    Y, Q_current, Z, g_y, theta_y, theta_q, g_q, tau2,
-    kernel_type='separable_squared_exponential'
-)
-```
-
-**R and Q for 3-Layer:**
-```python
-# D=1
-R_new = sample_R_3layer_ESS(Y, R_current, Q, g_q, theta_q, theta_r, g_r, ...)
-Q_new = sample_Q_3layer_ESS(Q_current, R, Y, g_y, theta_y, g_q, theta_q, ...)
-
-# D>1: Dimension-wise ESS
-R_new = sample_R_3layer_ESS_Dgen(Y, R_current, Z, g_q, theta_q, theta_r, g_r, ...)
-Q_new = sample_Q_3layer_ESS_Dgen(Q_current, R, Y, g_y, theta_y, g_q, theta_q, ...)
-```
-
-## Hyperparameter Configuration
-
-| Parameter | Prior | Hyperparameters | MH Bounds | Sampler |
-|-----------|-------|-----------------|-----------|---------|
-| τ² | InvGamma | α₁=1.0, α₂=1000 | - | Gibbs |
-| g | Gamma | β₁=0.01, β₂=0.005 | l=1.0, u=2.0 | MH |
-| θ | Gamma | γ₁=1.5, γ₂=3.9 | l=1.0, u=2.0 | MH |
-| θ_q (2-layer) | Gamma | γ₁=1.5, γ₂=3.9/3 | l=1.0, u=2.0 | MH |
-| θ_r (3-layer) | Gamma | γ₁=1.5, γ₂=3.9/6 | l=1.0, u=2.0 | MH |
-| Λ | - | ν=10·ones(D), ε=2.0 | - | ESS |
-| M | Normal | M₀, κ | - | Conjugate |
-| V | InvGamma | a, b | - | Conjugate |
-
-## MLE Options
-
-All hyperparameters support MLE as an alternative to MCMC:
-
-```python
-# Individual MLE
-tau2_mle = estimate_tau2_MLE(Y, Z, g, theta_D, kernel_type='...')
-g_mle = estimate_g_MLE(Y, Z, theta_D, tau2, kernel_type='...')
-theta_mle = estimate_theta_D_MLE(Y, Z, g, tau2, kernel_type='...')
-
-# Note: W, M, V, Lambda, Q, R always use MCMC (no MLE option)
-```
-
-## Special Features
-
-### Dimension-Wise Sampling for D>1
-
-For separable kernels with D>1:
-- `sample_theta_D` loops over dimensions: `for m in range(D)`
-- Each dimension sampled independently
-- Input: Column-wise Z[:, m], response: Full Y
-- Returns: Vector of lengthscales (D,)
-
-### Strict Descending Order for Lambda (D>1)
-
-For D>1, `sample_Lambda_elliptical_slice` ensures:
-- Diagonal values in strict descending order
-- Resamples if order violated
-- Uses ESS with constraint checking
-
-### Latent Layer Hyperparameters
-
-For multi-layer models:
-- **Q layer**: `g_q = 0.0` (fixed), `tau2_q = 1.0` (fixed), only `theta_q` sampled
-- **R layer**: `g_r = 0.0` (fixed), `tau2_r = 1.0` (fixed), only `theta_r` sampled
-- Latent layers use ESS for Q and R sampling
-
-## See Also
-
-- `../Gibbs Sampling/` - Uses these samplers in full Gibbs loops
-- `../Multichain/` - Multi-chain framework using these samplers
-- `../run_multichains.py` - Main interface with all hyperparameters exposed
-- `../SAMPLING_README.md` - Detailed algorithm documentation
+Automatic matrix starts use an SVD and rstiefel draws. Matching-dimension simulations initialize W from the stored truth; application and mismatched-dimension models use a matrix draw. Automatic Q/R starts are independent standard Normal arrays for each chain.

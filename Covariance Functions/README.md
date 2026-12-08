@@ -1,169 +1,33 @@
-# Covariance Functions Module
+# GP kernels
 
-This module implements covariance kernel functions with their log-likelihoods and gradients with respect to the projection matrix W.
+Squared-exponential and Matérn 3/2 kernels and their W gradients.
+Choose a kernel in [bdr_settings.py](../bdr_settings.py) using these exact names:
 
-## Contents
+| Kernel name | Family | Outer GP lengthscales |
+| --- | --- | --- |
+| `isotropic_squared_exponential` | Squared-exponential | One shared lengthscale |
+| `separable_squared_exponential` | Squared-exponential | D lengthscales |
+| `isotropic_matern32` | Matérn 3/2 | One shared lengthscale |
+| `separable_matern32` | Matérn 3/2 | D lengthscales |
 
-- `covariance_kernel_functions_and_gradients_W.py` - All kernel implementations
-- `__init__.py` - Package initialization
-
-## Available Kernels
-
-### 1. Isotropic Squared Exponential
-
-**Use when:** All dimensions share the same lengthscale
-
-```python
-from covariance_kernel_functions_and_gradients_W import get_kernel_instance
-
-# For D=1 or isotropic case
-kernel = get_kernel_instance('isotropic_squared_exponential', theta=1.0, g=0.01, tau2=1.0, D=1)
-
-# Compute covariance
-K = kernel.compute_covariance(Z1, Z2)
-
-# Log-likelihood
-loglik = kernel.log_likelihood(Y, Z)
-
-# Gradient w.r.t. W
-grad = kernel.gradient_log_likelihood_W(Y, Z, W, X, use_tf=False)
-```
-
-### 2. Separable Squared Exponential
-
-**Use when:** Each dimension has its own lengthscale (D>1)
+Here D is the fitted input dimension of the outer GP. Isotropic kernels keep one shared lengthscale when D > 1.
 
 ```python
-# For D>1 with dimension-wise lengthscales
-kernel = get_kernel_instance('separable_squared_exponential', theta=np.array([1.0, 1.5]), g=0.01, tau2=1.0, D=2)
+# Simulation kernel
+KERNEL_TYPE = "isotropic_squared_exponential"
 
-# theta is a vector of shape (D,)
-K = kernel.compute_covariance(Z1, Z2)
-loglik = kernel.log_likelihood(Y, Z)
-grad = kernel.gradient_log_likelihood_W(Y, Z, W, X, use_tf=False)
+# Application kernels: choose a kernel separately for each dataset
+APPLICATION_KERNELS = {
+    "elliptical_pde": "separable_matern32",
+    "onera": "separable_squared_exponential",
+}
 ```
 
-### 3. Isotropic Matérn-3/2
+All four names are supported for `KERNEL_TYPE` and as values in `APPLICATION_KERNELS`.
+`KERNEL_TYPE` is used in simulation mode; `APPLICATION_KERNELS` selects the kernel by application name.
 
-**Use when:** Need less smooth functions than squared exponential
+The implementations and NumPy/TensorFlow W gradients are in [covariance_kernel_functions_and_gradients_W.py](covariance_kernel_functions_and_gradients_W.py). Set `USE_TF_GRADIENTS = False` for NumPy gradients, or `True` to request TensorFlow gradients when TensorFlow is installed.
 
-```python
-kernel = get_kernel_instance('isotropic_matern32', theta=1.0, g=0.01, tau2=1.0, D=1)
-```
+NumPy uses analytic W derivatives and Cholesky solves, including the GP variance scaling and numerical jitter used by the likelihood. It supports all four kernels in layers 1, 2, and 3 without requiring TensorFlow.
 
-### 4. Separable Matérn-3/2
-
-**Use when:** D>1 with dimension-wise Matérn-3/2 kernels
-
-```python
-kernel = get_kernel_instance('separable_matern32', theta=np.array([1.0, 1.5]), g=0.01, tau2=1.0, D=2)
-```
-
-## Kernel Factory Function
-
-The recommended way to create kernels:
-
-```python
-from parameter_sampler_D1 import get_kernel_instance  # For D=1
-from parameter_sampler_Dgeneral import get_kernel_instance  # For D>1
-
-# Automatically selects correct kernel class
-kernel = get_kernel_instance(
-    kernel_type='separable_squared_exponential',
-    theta=theta,  # Scalar for isotropic, vector for separable
-    g=g,          # Nugget parameter
-    tau2=tau2,    # Noise variance
-    D=D           # Reduced dimension
-)
-```
-
-## Features
-
-### Covariance Computation
-
-```python
-# Between two sets of inputs
-K = kernel.compute_covariance(Z1, Z2)
-# Returns: (n1, n2) covariance matrix
-
-# Self-covariance
-K = kernel.compute_covariance(Z, Z)
-# Returns: (n, n) covariance matrix
-```
-
-### Log-Likelihood
-
-```python
-loglik = kernel.log_likelihood(Y, Z)
-# Y: (n,) response vector
-# Z: (n, D) input matrix
-# Returns: scalar log-likelihood
-```
-
-### Gradients with Respect to W
-
-**NumPy Analytical Gradients:**
-```python
-grad = kernel.gradient_log_likelihood_W(
-    Y=Y, Z=Z, W=W, X=X,
-    use_tf=False  # Use analytical gradients
-)
-# Returns: (p, D) gradient matrix
-```
-
-**TensorFlow Automatic Differentiation:**
-```python
-grad = kernel.gradient_log_likelihood_W(
-    Y=Y, Z=Z, W=W, X=X,
-    use_tf=True  # Use TensorFlow gradients
-)
-# Returns: (p, D) gradient matrix
-```
-
-## Gradient Options
-
-All kernels support two gradient computation methods:
-
-1. **Analytical (NumPy):** Hand-derived derivatives
-   - Set `use_tf=False`
-   - Faster for small problems
-   - No dependencies on TensorFlow
-   - Recommended for D=1
-
-2. **Automatic Differentiation (TensorFlow):**
-   - Set `use_tf=True`
-   - Accurate for complex cases
-   - Requires TensorFlow
-   - Recommended for D>1
-
-## Kernel Selection Guide
-
-| Kernel Type | When to Use | D | theta Shape |
-|------------|-------------|---|-------------|
-| `isotropic_squared_exponential` | All dimensions share lengthscale | D=1 or any | Scalar |
-| `separable_squared_exponential` | Each dimension has own lengthscale | D>1 | Vector (D,) |
-| `isotropic_matern32` | Less smooth, isotropic | D=1 or any | Scalar |
-| `separable_matern32` | Less smooth, separable | D>1 | Vector (D,) |
-
-## Integration with Framework
-
-Kernels are automatically selected based on:
-- `kernel_type` parameter in configuration
-- `D` value (determines isotropic vs separable)
-- Default: `isotropic_squared_exponential` for D=1, `separable_squared_exponential` for D>1
-
-```python
-from run_multichains import create_config_D2_L1
-
-config = create_config_D2_L1(
-    p=10,
-    seed=42,
-    kernel_type='separable_squared_exponential'  # Specify kernel
-)
-```
-
-## See Also
-
-- `../Parameter Sampler/` - Uses kernels for MCMC sampling
-- `../Gibbs Sampling/` - Uses kernels in Gibbs samplers
-- `../run_multichains.py` - Main interface with kernel selection
+The table describes the outer response GP. Each latent Q/R column has its own GP hyperparameters, including when the outer kernel is isotropic.

@@ -1,89 +1,103 @@
 #!/usr/bin/env python3
-# Case 1a
-#
-# This example runs one synthetic Case 1a, data-dimension-1 experiment through
-# Scripts/run_simulation.py.
-#
-# Syntax-check this example without running the simulation:
-# python3 -m py_compile Run_Example/run_one_case.py
-#
-# Run the Case 1a example:
-# python3 Run_Example/run_one_case.py
-#
-# Expected Case 1a output:
-# - Creates ./simulation_outputs.
-# - Runs Case 1 with DATA_DIMENSIONS = [1] and SAMPLE_SIZE = 350.
-# - Produces per-run folders, posterior summary tables, time-complexity tables,
-#   diagnostic plots, metric comparison tables, and metric_boxplots_by_layer/.
-# - To reproduce the larger Case 1a setting, run again with SAMPLE_SIZE = 600.
-#
-# Similar plots and tables can be generated for the other synthetic cases by
-# editing the constants below:
-# - Case 1b: DATA_CASES = ["case1"], DATA_DIMENSIONS = [2], and run once with
-#   SAMPLE_SIZE = 350 and again with SAMPLE_SIZE = 600.
-# - Case 2a: DATA_CASES = ["case2"], DATA_DIMENSIONS = [1], and run once with
-#   SAMPLE_SIZE = 300 and again with SAMPLE_SIZE = 500.
-# - Case 2b: DATA_CASES = ["case2"], DATA_DIMENSIONS = [2], and run once with
-#   SAMPLE_SIZE = 300 and again with SAMPLE_SIZE = 500.
+"""Launch the experiment configured in the repository's bdr_settings.py."""
 
-from __future__ import annotations  # Allow modern type annotations consistently.
+from __future__ import annotations
 
+import argparse
+from pathlib import Path
+import shlex
 import subprocess
 import sys
-from pathlib import Path
 
 
-REPO_ROOT = Path(__file__).resolve().parents[1]  # Repository root: parent of Run_Example/.
-RUN_SIMULATION = REPO_ROOT / "Scripts" / "run_simulation.py"  # Simulation runner entry point.
+REPO_ROOT = Path(__file__).resolve().parents[1]
+for folder in (REPO_ROOT, REPO_ROOT / "Core"):
+    if str(folder) not in sys.path:
+        sys.path.insert(0, str(folder))
 
-SAMPLE_SIZE = 350  # Total generated samples before the train/test split.
-DATA_CASES = ["case1"]  # Synthetic data generator case(s) to run.
-DATA_DIMENSIONS = [1]  # True data-generation dimension(s).
-LAYERS = [1, 2, 3]  # Model depths to run.
-W_VARIANTS = ["full", "No_W_Selective", "W_Known"]  # Model variants to compare.
-VARIANT_DIMENSIONS = [  # Per-variant posterior dimensions.
-    "full=1,2,3",  # Run full BDR with posterior D = 1, 2, and 3.
-    "No_W_Selective=1,2,3",  # Run W/o selective BDR with posterior D = 1, 2, and 3.
-    "W_known=1",  # Run Oracle/W_Known only at D = 1 for Case 1a.
-]  # End of per-variant posterior dimension list.
-N_ITERATIONS = 2000  # MCMC iterations per chain.
-BURN_IN = 500  # Initial MCMC iterations discarded before summaries.
-THIN = 3  # Keep every third post-burn-in MCMC sample.
-OUTPUT_DIR = REPO_ROOT / "simulation_outputs"  # Folder where all outputs are written.
-KERNEL_TYPE = "isotropic_squared_exponential"  # Covariance kernel used for this example.
+import bdr_settings as settings
+# Compatibility exports for the existing verification scripts; values live in
+# bdr_settings.py and are not configured separately here.
+from bdr_settings import (
+    DATA_CASES, DATA_DIMENSIONS, KERNEL_TYPE, LAYERS, W_VARIANTS,
+)
+from experiment_parallel import parallel_enabled
+
+VARIANT_DIMENSIONS = getattr(settings, "VARIANT_DIMENSIONS", None)
+
+RUN_SIMULATION = REPO_ROOT / "Scripts" / "run_simulation.py"
 
 
-def extend_values(command: list[str], option: str, values: list[object]) -> None:
-    """Append an argparse option followed by one or more values."""
-    command.append(option)
-    command.extend(str(value) for value in values)
+def extend_values(command, option, values):
+    command.extend([option, *(str(value) for value in values)])
 
 
-def build_command() -> list[str]:
-    """Build the exact command list passed to subprocess.run."""
-    command = [sys.executable, str(RUN_SIMULATION)]
-    command.extend(["--sample-size", str(SAMPLE_SIZE)])
-    extend_values(command, "--data-cases", DATA_CASES)
-    extend_values(command, "--data-dimensions", DATA_DIMENSIONS)
-    extend_values(command, "--layers", LAYERS)
-    command.extend(["--kernel-type", KERNEL_TYPE])
-    extend_values(command, "--w-variants", W_VARIANTS)
-    extend_values(command, "--variant-dimensions", VARIANT_DIMENSIONS)
-    command.extend(["--n-iterations", str(N_ITERATIONS)])
-    command.extend(["--burn-in", str(BURN_IN)])
-    command.extend(["--thin", str(THIN)])
-    command.extend(["--output-dir", str(OUTPUT_DIR)])
-    return command
+def build_command(mode=None, extra_args=()):
+    """Both runners read bdr_settings; extra CLI arguments override defaults."""
+    mode = settings.RUN_MODE if mode is None else mode
+    if mode not in {"simulation", "application"}:
+        raise ValueError('RUN_MODE must be "simulation" or "application" in bdr_settings.py.')
+    runner = REPO_ROOT / "Scripts" / f"run_{mode}.py"
+    command = [sys.executable, str(runner)]
+    for option, value in {
+        "--n-chains": settings.N_CHAINS, "--n-iterations": settings.N_ITERATIONS,
+        "--burn-in": settings.BURN_IN, "--thin": settings.THIN,
+        "--seed": settings.SEED, "--train-fraction": settings.TRAIN_FRACTION,
+        "--mv-sampler": settings.MV_SAMPLER,
+        "--max-workers": getattr(settings, "MAX_WORKERS", 2),
+        "--threads-per-worker": getattr(settings, "THREADS_PER_WORKER", 1),
+    }.items():
+        command.extend([option, str(value)])
+    extend_values(command, "--posterior-dimensions", settings.POSTERIOR_DIMENSIONS)
+    extend_values(command, "--layers", settings.LAYERS)
+    if mode == "simulation":
+        command.extend(["--sample-size", str(settings.SAMPLE_SIZE), "--kernel-type", settings.KERNEL_TYPE])
+        extend_values(command, "--data-cases", settings.DATA_CASES)
+        extend_values(command, "--data-dimensions", settings.DATA_DIMENSIONS)
+        if not any(item.split("=", 1)[0] == "--include-w-variants" for item in extra_args):
+            extend_values(command, "--w-variants", settings.W_VARIANTS)
+        dimensions = getattr(settings, "VARIANT_DIMENSIONS", None)
+        output = settings.SIMULATION_OUTPUT_DIR
+    else:
+        from experiment_config import runner_defaults
+
+        defaults = runner_defaults(application=True)
+        extend_values(command, "--applications", defaults["applications"])
+        extend_values(command, "--elliptical-outputs", defaults["elliptical_outputs"])
+        extend_values(command, "--onera-targets", defaults["onera_targets"])
+        extend_values(command, "--variants", defaults["variants"])
+        if settings.MAX_ROWS is not None:
+            command.extend(["--max-rows", str(settings.MAX_ROWS)])
+        dimensions = defaults["variant_dimensions"]
+        output = settings.APPLICATION_OUTPUT_DIR
+    override_names = {item.split("=", 1)[0] for item in extra_args}
+    dimension_overrides = {"--posterior-dimensions", "--dimensions", "--w-variants", "--variants", "--include-w-variants"}
+    if dimensions and not override_names & (dimension_overrides | {"--variant-dimensions"}):
+        extend_values(command, "--variant-dimensions", dimensions)
+    if settings.RSTIEFEL_RSCOL is not None:
+        command.extend(["--rstiefel-rscol", str(settings.RSTIEFEL_RSCOL)])
+    command.append("--use-tf-gradients" if settings.USE_TF_GRADIENTS else "--no-use-tf-gradients")
+    command.append("--parallel" if parallel_enabled(getattr(settings, "PARALLEL", False)) else "--no-parallel")
+    command.append("--metric-plots" if getattr(settings, "SAVE_METRIC_PLOTS", True) else "--no-metric-plots")
+    command.append("--metric-tables" if getattr(settings, "SAVE_METRIC_TABLES", True) else "--no-metric-tables")
+    if settings.PREDICTIVE_SEED is not None:
+        command.extend(["--predictive-seed", str(settings.PREDICTIVE_SEED)])
+    command.extend(["--output-dir", str(output)])
+    return [*command, *extra_args]
 
 
-def main() -> int:
-    """Run the Case 1a command and return the child process exit code."""
-    command = build_command()
-    print("Running Case 1a command:")
-    print(" ".join(f'"{part}"' if " " in part else part for part in command))
-    completed = subprocess.run(command, cwd=REPO_ROOT)
-    return completed.returncode
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=["simulation", "application"], default=None)
+    parser.add_argument("--dry-run", action="store_true", help="Print the runner command without sampling.")
+    args, extra_args = parser.parse_known_args()
+    command = build_command(args.mode, extra_args)
+    print(f"Settings: {settings.__file__}", flush=True)
+    print(f"Running: {' '.join(shlex.quote(argument) for argument in command)}", flush=True)
+    if args.dry_run:
+        return 0
+    return subprocess.run(command, cwd=REPO_ROOT).returncode
 
 
-if __name__ == "__main__":  # Only execute when this file is run directly.
-    raise SystemExit(main())  # Exit with the same status code as the simulation runner.
+if __name__ == "__main__":
+    raise SystemExit(main())

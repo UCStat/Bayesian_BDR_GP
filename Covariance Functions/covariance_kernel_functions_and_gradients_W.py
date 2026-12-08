@@ -18,8 +18,10 @@ Both NumPy and TensorFlow implementations are provided where applicable.
 """
 
 import numpy as np
+from scipy.linalg import cho_factor, cho_solve
 from typing import Tuple, Optional, Dict, Any
 import warnings
+from gp_numerics import gp_numerical_jitter, regularize_gp_covariance
 
 # Optional TensorFlow import
 try:
@@ -32,6 +34,16 @@ except ImportError:
         Variable = Any
     tf = _TensorFlowStub()  # type: ignore[assignment]
     warnings.warn("TensorFlow not available. TensorFlow-based methods will not work.")
+
+
+def _pairwise_W_gradient(X, Z, pair_weights):
+    """Contract pair_weights[i,j] * (Z[i,d]-Z[j,d]) * (X[i,k]-X[j,k])."""
+    gradient = np.empty((X.shape[1], Z.shape[1]), dtype=float)
+    for d in range(Z.shape[1]):
+        weighted = pair_weights * (Z[:, d:d+1] - Z[:, d:d+1].T)
+        # Summing rows and columns avoids an (n,n,p) array of X differences.
+        gradient[:, d] = X.T @ (weighted.sum(axis=1) - weighted.sum(axis=0))
+    return gradient
 
 
 # =============================================================================
@@ -53,6 +65,7 @@ class BaseKernel:
         self.lengthscales = np.atleast_1d(lengthscales)
         self.nugget = nugget
         self.tau2 = tau2
+        self.numerical_jitter = gp_numerical_jitter()
     
     def compute_covariance(self, Z: np.ndarray, Z_prime: Optional[np.ndarray] = None) -> np.ndarray:
         """Compute covariance matrix. To be implemented by subclasses."""
@@ -60,7 +73,7 @@ class BaseKernel:
     
     def compute_sigma(self, Z: np.ndarray) -> np.ndarray:
         """
-        Compute Σ_y = τ²(C_y + g*I_n).
+        Compute Σ_y = τ²(C_y + (g + numerical_jitter)*I_n).
         
         Args:
             Z: Reduced dimensional inputs (n, D)
@@ -71,7 +84,7 @@ class BaseKernel:
         C = self.compute_covariance(Z)
         n = C.shape[0]
         Sigma = self.tau2 * (C + self.nugget * np.eye(n))
-        return Sigma
+        return regularize_gp_covariance(Sigma, variance=self.tau2, jitter=self.numerical_jitter)
     
     def log_likelihood(self, Y: np.ndarray, Z: np.ndarray) -> float:
         """
@@ -110,6 +123,18 @@ class BaseKernel:
         
         return log_lik
     
+    def _log_likelihood_covariance_weights(self, Y: np.ndarray, Z: np.ndarray) -> np.ndarray:
+        """Return d(log L)/dC = tau2/2 * (alpha alpha.T - Sigma^{-1}).
+
+        Sigma = tau2*(C + (g+jitter)*I), and alpha = Sigma^{-1}Y.
+        The nugget and numerical jitter are constant with respect to W.
+        """
+        factor = cho_factor(self.compute_sigma(Z), lower=True)
+        alpha = cho_solve(factor, np.asarray(Y, dtype=float).reshape(-1))
+        precision = cho_solve(factor, np.eye(len(alpha)), check_finite=False)
+        weights = (self.tau2 / 2.0) * (np.outer(alpha, alpha) - precision)
+        return (weights + weights.T) / 2.0
+
     def gradient_log_likelihood_W(self, Y: np.ndarray, X: np.ndarray, W: np.ndarray) -> np.ndarray:
         """
         Compute gradient of log-likelihood with respect to W.
@@ -190,81 +215,19 @@ class IsotropicSquaredExponentialKernel(BaseKernel):
         D = 0.5 * np.sum(diff**2, axis=2)
         return D
     
-    def gradient_covariance_W(self, X: np.ndarray, W: np.ndarray, 
-                             C: Optional[np.ndarray] = None) -> np.ndarray:
-        """
-        Compute gradient of covariance matrix with respect to W.
-        
-        Using equation (2.3):
-            ∂C/∂W = -(1/θ) * (C ⊙ D) * X^T * (XW)
-        
-        where ⊙ is Hadamard product and D_{ij} = 0.5||x_i - x_j||².
-        
-        Args:
-            X: Input matrix (n, p)
-            W: Projection matrix (p, D)
-            C: Precomputed covariance matrix (n, n). If None, computed.
-            
-        Returns:
-            Gradient tensor (p, D)
-        """
+    def gradient_covariance_W(self, X: np.ndarray, W: np.ndarray,
+                              C: Optional[np.ndarray] = None) -> np.ndarray:
+        """Gradient of the sum of self-covariance entries with respect to W."""
         Z = X @ W
-        
         if C is None:
             C = self.compute_covariance(Z)
-        
-        # Compute D matrix
-        D = self.compute_D_matrix(X)
-        
-        # Hadamard product: C ⊙ D
-        C_hadamard_D = C * D
-        
-        # Gradient: -(1/θ) * (C ⊙ D) * X^T * (XW)
-        grad_W = -(1.0 / self.theta) * (X.T @ C_hadamard_D @ X @ W)
-        
-        return grad_W
+        return _pairwise_W_gradient(X, Z, -C) / self.theta
     
     def gradient_log_likelihood_W(self, Y: np.ndarray, X: np.ndarray, W: np.ndarray) -> np.ndarray:
-        """
-        Compute gradient of log-likelihood with respect to W.
-        
-        Using chain rule:
-            ∂ℓ/∂W = tr(H * ∂C/∂W)
-        
-        where H = (1/τ²)αα^T - Σ^{-1} and α = Σ^{-1}Y.
-        
-        Args:
-            Y: Response vector (n,)
-            X: Input matrix (n, p)
-            W: Projection matrix (p, D)
-            
-        Returns:
-            Gradient matrix (p, D)
-        """
-        Y = Y.reshape(-1, 1)
-        n = len(Y)
-        
+        """Apply dC/dW[k,d] = -C * delta_Z[d] * delta_X[k] / theta."""
         Z = X @ W
-        Sigma = self.compute_sigma(Z)
-        C = self.compute_covariance(Z)
-        
-        # Compute α = Σ^{-1}Y
-        alpha = np.linalg.solve(Sigma, Y)
-        
-        # Compute H = (1/τ²)αα^T - Σ^{-1}
-        Sigma_inv = np.linalg.inv(Sigma)
-        H = (1.0 / self.tau2) * (alpha @ alpha.T) - Sigma_inv
-        
-        # Compute D matrix
-        D = self.compute_D_matrix(X)
-        
-        # Compute weighted matrix: H ⊙ C ⊙ D
-        weighted = H * C * D
-        
-        # Gradient
-        grad_W = -(1.0 / self.theta) * (X.T @ weighted @ X @ W)
-        
-        return grad_W
+        weights = self._log_likelihood_covariance_weights(Y, Z)
+        return _pairwise_W_gradient(X, Z, -weights * self.compute_covariance(Z)) / self.theta
     
     def gradient_log_likelihood_W_tf(self, Y: tf.Tensor, X: tf.Tensor, 
                                      W: tf.Variable) -> tf.Tensor:
@@ -297,7 +260,7 @@ class IsotropicSquaredExponentialKernel(BaseKernel):
             # Compute Σ
             n = tf.shape(C)[0]
             tau2_tf = tf.cast(self.tau2, dtype=C.dtype)
-            nugget_tf = tf.cast(self.nugget, dtype=C.dtype)
+            nugget_tf = tf.cast(self.nugget + self.numerical_jitter, dtype=C.dtype)
             Sigma = tau2_tf * (C + nugget_tf * tf.eye(n, dtype=C.dtype))
             
             # Compute log-likelihood
@@ -371,113 +334,16 @@ class SeparableSquaredExponentialKernel(BaseKernel):
         return C
     
     def gradient_log_likelihood_W(self, Y: np.ndarray, X: np.ndarray, W: np.ndarray) -> np.ndarray:
-        """
-        Compute gradient of log-likelihood with respect to W.
-        
-        Using the componentwise formula:
-            ∂ℓ/∂W_{pℓ} = -(1/(2θ_ℓ²)) * ∑_{i,j} H_{ij} * C_{ij} * (Z_{iℓ} - Z_{jℓ}) * (X_{ip} - X_{jp})
-        
-        where H = (1/τ²)αα^T - Σ^{-1}.
-        
-        Args:
-            Y: Response vector (n,)
-            X: Input matrix (n, p)
-            W: Projection matrix (p, D)
-            
-        Returns:
-            Gradient matrix (p, D)
-        """
-        Y = Y.reshape(-1, 1)
-        n, p = X.shape
-        D = W.shape[1]
-        
-        Z = X @ W  # (n, D)
-        Sigma = self.compute_sigma(Z)
-        C = self.compute_covariance(Z)
-        
-        # Compute α = Σ^{-1}Y
-        alpha = np.linalg.solve(Sigma, Y)
-        
-        # Compute H = (1/τ²)αα^T - Σ^{-1}
-        Sigma_inv = np.linalg.inv(Sigma)
-        H = (1.0 / self.tau2) * (alpha @ alpha.T) - Sigma_inv
-        
-        # Initialize gradient
-        grad_W = np.zeros((p, D))
-        
-        # Compute gradient for each element
-        for ell in range(D):
-            theta_ell_sq = self.lengthscales[ell]**2
-            
-            # Compute Z differences for dimension ell: (n, n)
-            Z_diff = Z[:, ell:ell+1] - Z[:, ell:ell+1].T  # (n, n)
-            
-            # Compute X differences: (n, n, p)
-            X_diff = X[:, np.newaxis, :] - X[np.newaxis, :, :]  # (n, n, p)
-            
-            # Weighted matrix: H ⊙ C ⊙ Z_diff
-            weighted = H * C * Z_diff  # (n, n)
-            
-            # Sum over i,j for each p
-            for p_idx in range(p):
-                grad_W[p_idx, ell] = -(1.0 / (2.0 * theta_ell_sq)) * np.sum(
-                    weighted * X_diff[:, :, p_idx]
-                )
-        
-        return grad_W
-    
-    def gradient_log_likelihood_W_vectorized(self, Y: np.ndarray, X: np.ndarray, 
-                                            W: np.ndarray) -> np.ndarray:
-        """
-        Vectorized version of gradient computation (more efficient).
-        
-        Args:
-            Y: Response vector (n,)
-            X: Input matrix (n, p)
-            W: Projection matrix (p, D)
-            
-        Returns:
-            Gradient matrix (p, D)
-        """
-        Y = Y.reshape(-1, 1)
-        n, p = X.shape
-        D = W.shape[1]
-        
+        """Contract d(log L)/dC with the SE derivative for each W column."""
         Z = X @ W
-        Sigma = self.compute_sigma(Z)
-        C = self.compute_covariance(Z)
-        
-        # Compute α and H
-        alpha = np.linalg.solve(Sigma, Y)
-        Sigma_inv = np.linalg.inv(Sigma)
-        H = (1.0 / self.tau2) * (alpha @ alpha.T) - Sigma_inv
-        
-        # Compute H ⊙ C
-        HC = H * C  # (n, n)
-        
-        # Initialize gradient
-        grad_W = np.zeros((p, D))
-        
-        # Compute X differences for efficiency
-        X_diff = X[:, np.newaxis, :] - X[np.newaxis, :, :]  # (n, n, p)
-        
-        # Vectorized computation per dimension
-        for ell in range(D):
-            theta_ell_sq = self.lengthscales[ell]**2
-            
-            # Z differences for dimension ell
-            Z_diff = Z[:, ell:ell+1] - Z[:, ell:ell+1].T  # (n, n)
-            
-            # Weighted matrix for this dimension
-            weighted = HC * Z_diff  # (n, n)
-            
-            # Gradient for dimension ell using proper formula
-            for k in range(p):
-                grad_W[k, ell] = -(1.0 / (2.0 * theta_ell_sq)) * np.sum(
-                    weighted * X_diff[:, :, k]
-                )
-        
-        return grad_W
+        weights = self._log_likelihood_covariance_weights(Y, Z)
+        return (_pairwise_W_gradient(X, Z, -weights * self.compute_covariance(Z))
+                / self.lengthscales**2)
+    
+    def gradient_log_likelihood_W_vectorized(self, Y: np.ndarray, X: np.ndarray,
+                                             W: np.ndarray) -> np.ndarray:
+        """Use the same pairwise contraction as the standard NumPy gradient."""
+        return self.gradient_log_likelihood_W(Y, X, W)
     
     def gradient_log_likelihood_W_tf(self, Y: tf.Tensor, X: tf.Tensor, 
                                      W: tf.Variable) -> tf.Tensor:
@@ -510,7 +376,7 @@ class SeparableSquaredExponentialKernel(BaseKernel):
             # Compute Σ
             n = tf.shape(C)[0]
             tau2_tf = tf.cast(self.tau2, dtype=C.dtype)
-            nugget_tf = tf.cast(self.nugget, dtype=C.dtype)
+            nugget_tf = tf.cast(self.nugget + self.numerical_jitter, dtype=C.dtype)
             Sigma = tau2_tf * (C + nugget_tf * tf.eye(n, dtype=C.dtype))
             
             # Compute log-likelihood
@@ -539,7 +405,7 @@ class SeparableMatern32Kernel(BaseKernel):
     
     Mathematical form:
         R = ∑_{ℓ=1}^D (z_{iℓ} - z_{jℓ})² / θ_ℓ²
-        C_{ij} = (1 + √3*R) * exp(-√3*R)
+        C_{ij} = (1 + sqrt(3*R)) * exp(-sqrt(3*R))
     """
     
     def __init__(self, lengthscales: np.ndarray, nugget: float = 1e-6, tau2: float = 1.0):
@@ -579,122 +445,40 @@ class SeparableMatern32Kernel(BaseKernel):
         
         sqrt3R = np.sqrt(3.0 * R)
         
-        # C = (1 + √3*R) * exp(-√3*R)
+        # C = (1 + sqrt(3*R)) * exp(-sqrt(3*R))
         C = (1.0 + sqrt3R) * np.exp(-sqrt3R)
         
         return C
     
+    def _covariance_pair_weights(self, Z: np.ndarray,
+                                 R: Optional[np.ndarray] = None) -> np.ndarray:
+        """Radial derivative factor, including the existing distance clamp."""
+        if R is None:
+            diff = Z[:, np.newaxis, :] - Z[np.newaxis, :, :]
+            R = np.sum(diff**2 / self.lengthscales**2, axis=2)
+        # dC/dR = -3/2 * exp(-sqrt(3R)); dR/dW supplies a factor of two.
+        radial = -3.0 * np.exp(-np.sqrt(3.0 * np.maximum(R, 1e-12)))
+        return np.where(R > 1e-12, radial, 0.0)
+
     def gradient_covariance_W_componentwise(self, X: np.ndarray, W: np.ndarray,
-                                           Z: Optional[np.ndarray] = None,
-                                           C: Optional[np.ndarray] = None,
-                                           R: Optional[np.ndarray] = None) -> np.ndarray:
-        """
-        Compute gradient using componentwise formula:
-            ∂C/∂W_{kj} = -(6R/θ_j²) * exp(-√3*R) * ∑_i (Z_{ij} - Z'_{ij})(X_{ik} - X'_{ik})
-        
-        For self-covariance (Z' = Z), this simplifies.
-        
-        Args:
-            X: Input matrix (n, p)
-            W: Projection matrix (p, D)
-            Z: Precomputed Z = XW (n, D)
-            C: Precomputed covariance (n, n)
-            R: Precomputed R matrix (n, n)
-            
-        Returns:
-            Gradient matrix (p, D)
+                                            Z: Optional[np.ndarray] = None,
+                                            C: Optional[np.ndarray] = None,
+                                            R: Optional[np.ndarray] = None) -> np.ndarray:
+        """Gradient of sum(C) with respect to W; C is accepted for compatibility.
+
+        Optional R is the squared scaled distance before the covariance clamp.
         """
         if Z is None:
             Z = X @ W
-        
-        n, p = X.shape
-        D = W.shape[1]
-        
-        # Compute R if not provided
-        if R is None:
-            diff = Z[:, np.newaxis, :] - Z[np.newaxis, :, :]
-            R = np.sum((diff**2) / (self.lengthscales**2), axis=2)
-            R = np.maximum(R, 1e-12)
-        
-        # Compute factor: -6R * exp(-√3*R)
-        sqrt3R = np.sqrt(3.0 * R)
-        factor = -6.0 * R * np.exp(-sqrt3R)  # (n, n)
-        
-        # Initialize gradient
-        grad_W = np.zeros((p, D))
-        
-        # Compute gradient for each dimension
-        for j in range(D):
-            theta_j_sq = self.lengthscales[j]**2
-            
-            # Z differences for dimension j
-            Z_diff = Z[:, j:j+1] - Z[:, j:j+1].T  # (n, n)
-            
-            # X differences
-            X_diff = X[:, np.newaxis, :] - X[np.newaxis, :, :]  # (n, n, p)
-            
-            # Weighted matrix
-            weighted = (factor / theta_j_sq) * Z_diff  # (n, n)
-            
-            # Sum over i,j for each k
-            for k in range(p):
-                grad_W[k, j] = np.sum(weighted * X_diff[:, :, k])
-        
-        return grad_W
+        return (_pairwise_W_gradient(X, Z, self._covariance_pair_weights(Z, R))
+                / self.lengthscales**2)
     
     def gradient_log_likelihood_W(self, Y: np.ndarray, X: np.ndarray, W: np.ndarray) -> np.ndarray:
-        """
-        Compute gradient of log-likelihood with respect to W.
-        
-        Args:
-            Y: Response vector (n,)
-            X: Input matrix (n, p)
-            W: Projection matrix (p, D)
-            
-        Returns:
-            Gradient matrix (p, D)
-        """
-        Y = Y.reshape(-1, 1)
-        n, p = X.shape
-        D = W.shape[1]
-        
+        """Contract the Matérn-3/2 covariance derivative with d(log L)/dC."""
         Z = X @ W
-        Sigma = self.compute_sigma(Z)
-        
-        # Compute α and H
-        alpha = np.linalg.solve(Sigma, Y)
-        Sigma_inv = np.linalg.inv(Sigma)
-        H = (1.0 / self.tau2) * (alpha @ alpha.T) - Sigma_inv
-        
-        # Compute R
-        diff = Z[:, np.newaxis, :] - Z[np.newaxis, :, :]
-        R = np.sum((diff**2) / (self.lengthscales**2), axis=2)
-        R = np.maximum(R, 1e-12)
-        
-        # Compute dC/dR = -3R * exp(-√3*R)
-        sqrt3R = np.sqrt(3.0 * R)
-        dC_dR = -3.0 * R * np.exp(-sqrt3R)  # (n, n)
-        
-        # Initialize gradient
-        grad_W = np.zeros((p, D))
-        
-        # Compute gradient for each dimension
-        for j in range(D):
-            theta_j_sq = self.lengthscales[j]**2
-            
-            # Z differences for dimension j
-            Z_diff = Z[:, j:j+1] - Z[:, j:j+1].T  # (n, n)
-            
-            # dR/dZ_{ij} = 2*(Z_{ij} - Z'_{ij}) / θ_j²
-            dR_dZ = 2.0 * Z_diff / theta_j_sq  # (n, n)
-            
-            # dC/dW contribution: H ⊙ dC/dR ⊙ dR/dZ
-            weighted = H * dC_dR * dR_dZ  # (n, n)
-            
-            # Chain rule through Z = XW
-            grad_W[:, j] = np.diag(X.T @ weighted @ X)
-        
-        return grad_W
+        weights = self._log_likelihood_covariance_weights(Y, Z)
+        return (_pairwise_W_gradient(X, Z, weights * self._covariance_pair_weights(Z))
+                / self.lengthscales**2)
     
     def gradient_log_likelihood_W_tf(self, Y: tf.Tensor, X: tf.Tensor, 
                                      W: tf.Variable) -> tf.Tensor:
@@ -721,7 +505,7 @@ class SeparableMatern32Kernel(BaseKernel):
             # Compute Σ
             n = tf.shape(C)[0]
             tau2_tf = tf.cast(self.tau2, dtype=C.dtype)
-            nugget_tf = tf.cast(self.nugget, dtype=C.dtype)
+            nugget_tf = tf.cast(self.nugget + self.numerical_jitter, dtype=C.dtype)
             Sigma = tau2_tf * (C + nugget_tf * tf.eye(n, dtype=C.dtype))
             
             # Compute log-likelihood
@@ -790,114 +574,25 @@ class IsotropicMatern32Kernel(BaseKernel):
         
         return C
     
+    def _covariance_pair_weights(self, Z: np.ndarray) -> np.ndarray:
+        """Derivative factor for the existing smoothed Euclidean distance."""
+        diff = Z[:, np.newaxis, :] - Z[np.newaxis, :, :]
+        distance = np.sqrt(np.sum(diff**2, axis=2) + 1e-12)
+        return -3.0 * np.exp(-np.sqrt(3.0) * distance / self.theta)
+
     def gradient_covariance_W(self, X: np.ndarray, W: np.ndarray,
-                             Z: Optional[np.ndarray] = None) -> np.ndarray:
-        """
-        Compute gradient of covariance with respect to W.
-        
-        For isotropic Matérn-3/2:
-            ∂C/∂W = -(3/θ²) * C * r * exp(-√3*r) * (ΔX)^T * ΔZ
-        
-        where r = ||z_i - z_j|| / θ.
-        
-        Args:
-            X: Input matrix (n, p)
-            W: Projection matrix (p, D)
-            Z: Precomputed Z = XW (n, D)
-            
-        Returns:
-            Gradient matrix (p, D)
-        """
+                              Z: Optional[np.ndarray] = None) -> np.ndarray:
+        """Gradient of the sum of self-covariance entries with respect to W."""
         if Z is None:
             Z = X @ W
-        
-        n, p = X.shape
-        D = W.shape[1]
-        
-        # Compute distances
-        Z_diff = Z[:, np.newaxis, :] - Z[np.newaxis, :, :]  # (n, n, D)
-        dist = np.sqrt(np.sum(Z_diff**2, axis=2) + 1e-12)  # (n, n)
-        
-        # Scaled distance
-        r = dist / self.theta
-        sqrt3r = np.sqrt(3.0) * r
-        
-        # Compute covariance
-        C = (1.0 + sqrt3r) * np.exp(-sqrt3r)
-        
-        # Compute factor: -(3/θ²) * r * exp(-√3*r)
-        factor = -(3.0 / (self.theta**2)) * r * np.exp(-sqrt3r)  # (n, n)
-        
-        # Weighted covariance
-        weighted = C * factor  # (n, n)
-        
-        # X differences
-        X_diff = X[:, np.newaxis, :] - X[np.newaxis, :, :]  # (n, n, p)
-        
-        # Gradient computation
-        grad_W = np.zeros((p, D))
-        for d in range(D):
-            for k in range(p):
-                # Sum over pairs (i,j)
-                grad_W[k, d] = np.sum(weighted * X_diff[:, :, k] * Z_diff[:, :, d])
-        
-        return grad_W
+        return _pairwise_W_gradient(X, Z, self._covariance_pair_weights(Z)) / self.theta**2
     
     def gradient_log_likelihood_W(self, Y: np.ndarray, X: np.ndarray, W: np.ndarray) -> np.ndarray:
-        """
-        Compute gradient of log-likelihood with respect to W.
-        
-        Args:
-            Y: Response vector (n,)
-            X: Input matrix (n, p)
-            W: Projection matrix (p, D)
-            
-        Returns:
-            Gradient matrix (p, D)
-        """
-        Y = Y.reshape(-1, 1)
-        n, p = X.shape
-        D = W.shape[1]
-        
+        """Use dC/dW[k,d] = -3*exp(-sqrt(3)*r)*delta_Z[d]*delta_X[k]/theta**2."""
         Z = X @ W
-        Sigma = self.compute_sigma(Z)
-        
-        # Compute α and H
-        alpha = np.linalg.solve(Sigma, Y)
-        Sigma_inv = np.linalg.inv(Sigma)
-        H = (1.0 / self.tau2) * (alpha @ alpha.T) - Sigma_inv
-        
-        # Compute distances
-        Z_diff = Z[:, np.newaxis, :] - Z[np.newaxis, :, :]  # (n, n, D)
-        dist = np.sqrt(np.sum(Z_diff**2, axis=2) + 1e-12)  # (n, n)
-        
-        # Scaled distance
-        r = dist / self.theta
-        sqrt3r = np.sqrt(3.0) * r
-        
-        # dC/dr = -3r * exp(-√3*r)
-        dC_dr = -3.0 * r * np.exp(-sqrt3r)  # (n, n)
-        
-        # dr/dZ_{id} = (Z_{id} - Z_{jd}) / (θ * ||z_i - z_j||)
-        # Avoid division by zero
-        safe_dist = np.maximum(dist, 1e-12)
-        dr_dZ = Z_diff / (self.theta * safe_dist[:, :, np.newaxis])  # (n, n, D)
-        
-        # X differences
-        X_diff = X[:, np.newaxis, :] - X[np.newaxis, :, :]  # (n, n, p)
-        
-        # Initialize gradient
-        grad_W = np.zeros((p, D))
-        
-        # Compute gradient
-        for d in range(D):
-            # H ⊙ dC/dr ⊙ dr/dZ
-            weighted = H * dC_dr * dr_dZ[:, :, d]  # (n, n)
-            
-            for k in range(p):
-                grad_W[k, d] = np.sum(weighted * X_diff[:, :, k])
-        
-        return grad_W
+        weights = self._log_likelihood_covariance_weights(Y, Z)
+        return (_pairwise_W_gradient(X, Z, weights * self._covariance_pair_weights(Z))
+                / self.theta**2)
     
     def gradient_log_likelihood_W_tf(self, Y: tf.Tensor, X: tf.Tensor, 
                                      W: tf.Variable) -> tf.Tensor:
@@ -926,7 +621,7 @@ class IsotropicMatern32Kernel(BaseKernel):
             # Compute Σ
             n = tf.shape(C)[0]
             tau2_tf = tf.cast(self.tau2, dtype=C.dtype)
-            nugget_tf = tf.cast(self.nugget, dtype=C.dtype)
+            nugget_tf = tf.cast(self.nugget + self.numerical_jitter, dtype=C.dtype)
             Sigma = tau2_tf * (C + nugget_tf * tf.eye(n, dtype=C.dtype))
             
             # Compute log-likelihood

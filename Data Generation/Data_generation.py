@@ -42,7 +42,11 @@ class DataGenerator:
             X_train, X_test, y_train, y_test
         """
         n = X.shape[0]
+        if not 0.0 < train_ratio < 1.0:
+            raise ValueError("train_ratio must be between 0 and 1.")
         n_train = int(n * train_ratio)
+        if n_train < 1 or n_train >= n:
+            raise ValueError("Sample size and train_ratio must leave nonempty training and testing sets.")
         
         indices = np.random.permutation(n)
         train_idx = indices[:n_train]
@@ -395,7 +399,7 @@ class Case2_Exponential(DataGenerator):
 
 
 # Example usage functions
-def generate_case1_1d(n: int = 350, seed: int = 42) -> dict:
+def generate_case1_1d(n: int = 350, seed: int = 42, train_ratio: float = 0.8) -> dict:
     """
     Generate Case 1 data with 1D subspace.
     
@@ -407,10 +411,10 @@ def generate_case1_1d(n: int = 350, seed: int = 42) -> dict:
         Dictionary with train/test data
     """
     generator = Case1_PolynomialChaos(dimension=1, seed=seed)
-    return generator.generate_data(n=n)
+    return generator.generate_data(n=n, train_ratio=train_ratio)
 
 
-def generate_case1_2d(n: int = 350, seed: int = 42) -> dict:
+def generate_case1_2d(n: int = 350, seed: int = 42, train_ratio: float = 0.8) -> dict:
     """
     Generate Case 1 data with 2D subspace.
     
@@ -422,10 +426,10 @@ def generate_case1_2d(n: int = 350, seed: int = 42) -> dict:
         Dictionary with train/test data
     """
     generator = Case1_PolynomialChaos(dimension=2, seed=seed)
-    return generator.generate_data(n=n)
+    return generator.generate_data(n=n, train_ratio=train_ratio)
 
 
-def generate_case2_piecewise(n: int = 300, seed: int = 42) -> dict:
+def generate_case2_piecewise(n: int = 300, seed: int = 42, train_ratio: float = 0.8) -> dict:
     """
     Generate Case 2 piecewise function data.
     
@@ -437,10 +441,10 @@ def generate_case2_piecewise(n: int = 300, seed: int = 42) -> dict:
         Dictionary with train/test data
     """
     generator = Case2_Piecewise(seed=seed)
-    return generator.generate_data(n=n)
+    return generator.generate_data(n=n, train_ratio=train_ratio)
 
 
-def generate_case2_exponential(n: int = 300, seed: int = 42) -> dict:
+def generate_case2_exponential(n: int = 300, seed: int = 42, train_ratio: float = 0.8) -> dict:
     """
     Generate Case 2 exponential function data.
     
@@ -452,29 +456,29 @@ def generate_case2_exponential(n: int = 300, seed: int = 42) -> dict:
         Dictionary with train/test data
     """
     generator = Case2_Exponential(seed=seed)
-    return generator.generate_data(n=n)
+    return generator.generate_data(n=n, train_ratio=train_ratio)
 
 
 # Convenience alias for the 1D Case 2 generator used by run_simulation.py.
-def generate_case2_1d(n: int = 300, seed: int = 42) -> dict:
+def generate_case2_1d(n: int = 300, seed: int = 42, train_ratio: float = 0.8) -> dict:
     """
     Generate Case 2 1D piecewise-function data.
 
     This wraps generate_case2_piecewise so callers can use the same
     case/dimension naming pattern as generate_case1_1d.
     """
-    return generate_case2_piecewise(n=n, seed=seed)
+    return generate_case2_piecewise(n=n, seed=seed, train_ratio=train_ratio)
 
 
 # Convenience alias for the 2D Case 2 generator used by run_simulation.py.
-def generate_case2_2d(n: int = 300, seed: int = 42) -> dict:
+def generate_case2_2d(n: int = 300, seed: int = 42, train_ratio: float = 0.8) -> dict:
     """
     Generate Case 2 2D exponential-function data.
 
     This wraps generate_case2_exponential so callers can use the same
     case/dimension naming pattern as generate_case1_2d.
     """
-    return generate_case2_exponential(n=n, seed=seed)
+    return generate_case2_exponential(n=n, seed=seed, train_ratio=train_ratio)
 
 
 if __name__ == "__main__":

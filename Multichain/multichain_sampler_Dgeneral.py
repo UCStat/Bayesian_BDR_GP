@@ -9,7 +9,7 @@ This module implements multi-chain MCMC sampling for D>1 (e.g., D=2, 3, 5) with:
     - Visualization (trace plots, density plots, autocorrelation, etc.)
     
 Key differences from D=1:
-    - θ is a VECTOR (D,) with one lengthscale per dimension
+    - θ_y is shared for isotropic kernels and dimension-specific for separable
     - W is a (p × D) matrix on Stiefel manifold
     - Plots for each dimension of θ
 """
@@ -17,21 +17,26 @@ Key differences from D=1:
 import numpy as np
 import pandas as pd
 import time
+from sampling_results import complete_chain, sampling_result
 import warnings
 import sys
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional, Union
 from scipy.stats import norm
+from scipy import stats
 
 # Add parent directories to path for imports
 base_dir = Path(__file__).parent.parent
-for folder in ["Gibbs Sampling", "Parameter Sampler", "BDR Metrics and Plot"]:
+for folder in ["Gibbs Sampling", "Parameter Sampler", "Metrics and Plots"]:
     folder_path = str(base_dir / folder)
     if folder_path not in sys.path:
         sys.path.insert(0, folder_path)
 
 from gibbs_sampler_layers_Dgeneral import GibbsSampler1Layer, GibbsSampler2Layer, GibbsSampler3Layer  # type: ignore[import]
-from parameter_sampler_Dgeneral import covar_sep  # type: ignore[import]
+from data_standardization import restore_predictive_moments
+from bic_parameters import bic_parameter_count
+from parameter_sampler_Dgeneral import covar_sep, get_kernel_instance, log_likelihood_gp  # type: ignore[import]
+from kernel_parameters import lengthscale_values
 from BDR_metrics import (  # type: ignore[import]
     compute_RMSPE, compute_NSME, compute_CRPS, compute_score, 
     compute_BIC, compute_MLPPD, compute_CP, compute_ALCI,
@@ -46,63 +51,9 @@ from BDR_plot import (  # type: ignore[import]
 
 
 # =============================================================================
-# Performance Metrics (same as D=1 but adapted for D>1)
+# Performance metrics are imported from BDR_metrics, exactly as in D=1.
+# Keep a single implementation for formulas and numerical safeguards.
 # =============================================================================
-
-def compute_RMSPE(y_true: np.ndarray, y_pred: np.ndarray) -> float:
-    """Root Mean Square Predictive Error."""
-    return np.sqrt(np.mean((y_true - y_pred)**2))
-
-
-def compute_NSME(y_true: np.ndarray, y_pred: np.ndarray) -> float:
-    """Nash-Sutcliffe Model Efficiency."""
-    ss_res = np.sum((y_true - y_pred)**2)
-    ss_tot = np.sum((y_true - np.mean(y_true))**2)
-    return 1 - ss_res / ss_tot
-
-
-def compute_CRPS(y_true: np.ndarray, y_pred_mean: np.ndarray, 
-                y_pred_std: np.ndarray) -> float:
-    """Continuous Ranked Probability Score."""
-    z = (y_true - y_pred_mean) / y_pred_std
-    phi_z = norm.pdf(z)
-    Phi_z = norm.cdf(z)
-    
-    crps_values = y_pred_std * (1/np.sqrt(np.pi) - 2*phi_z - z*(2*Phi_z - 1))
-    return np.mean(crps_values)
-
-
-def compute_score(y_true: np.ndarray, y_pred_mean: np.ndarray, 
-                 Sigma_pred: np.ndarray) -> float:
-    """Predictive Log-Likelihood Score."""
-    residual = y_true - y_pred_mean
-    
-    sign, logdet = np.linalg.slogdet(Sigma_pred)
-    if sign <= 0:
-        return -np.inf
-    
-    try:
-        Sigma_inv = np.linalg.inv(Sigma_pred)
-        quad_form = residual.T @ Sigma_inv @ residual
-    except:
-        return -np.inf
-    
-    score = -logdet - quad_form
-    return score
-
-
-def compute_BIC(log_likelihood: float, n_params: int, n_train: int) -> float:
-    """Bayesian Information Criterion."""
-    return log_likelihood - 0.5 * n_params * np.log(n_train)
-
-
-def compute_MLPPD(y_true: np.ndarray, y_pred_mean: np.ndarray, 
-                 y_pred_var: np.ndarray) -> float:
-    """Mean Log Pointwise Predictive Density."""
-    log_lik_points = -0.5 * np.log(2 * np.pi * y_pred_var) - \
-                     (y_true - y_pred_mean)**2 / (2 * y_pred_var)
-    return np.mean(log_lik_points)
-
 
 # =============================================================================
 # Prediction Functions for D>1
@@ -161,7 +112,8 @@ def _gp_conditional(
     y_train: np.ndarray,
     theta,
     g: float,
-    tau2: float
+    tau2: float,
+    kernel_type: str = 'separable_squared_exponential',
     ) -> Tuple[np.ndarray, np.ndarray]:
     """
     GP conditioning step:
@@ -171,9 +123,10 @@ def _gp_conditional(
     X_star = _as_2d(X_star)
     y_train = np.asarray(y_train, dtype=float).reshape(-1)
 
-    K_nn = covar_sep(X_train, theta, g)
-    K_star_n = covar_sep_cross(X_star, X_train, theta)
-    K_star_star = covar_sep(X_star, theta, g)
+    kernel = get_kernel_instance(kernel_type,theta,g,1.0,X_train.shape[1])
+    K_nn = kernel.compute_sigma(X_train)
+    K_star_n = kernel.compute_covariance(X_star,X_train)
+    K_star_star = kernel.compute_sigma(X_star)
 
     jitter = 1e-8
     K_nn_j = K_nn + jitter * np.eye(K_nn.shape[0])
@@ -198,18 +151,19 @@ def predict_gp_single_sample(
     W: np.ndarray,
     theta_D_y: np.ndarray,
     g_y: float,
-    tau2_y: float
+    tau2_y: float,
+    kernel_type: str = 'separable_squared_exponential',
 ) -> Tuple[np.ndarray, np.ndarray]:
     """1-layer posterior prediction: Z -> Y."""
     Z_train = X_train @ W
     Z_new = X_new @ W
     D = Z_train.shape[1]
-    theta_y_vec = _as_vector(theta_D_y, D, default=1.0)
+    theta_y_vec = lengthscale_values(theta_D_y,D,kernel_type)
     return _gp_conditional(
         Z_new, Z_train, Y_train,
         theta=theta_y_vec,
         g=_as_scalar(g_y, default=0.0),
-        tau2=_as_scalar(tau2_y)
+        tau2=_as_scalar(tau2_y), kernel_type=kernel_type,
     )
 
 
@@ -224,7 +178,8 @@ def predict_dgp_2layer_single_sample(
     tau2_y: float,
     theta_q: np.ndarray,
     g_q: np.ndarray,
-    tau2_q: np.ndarray
+    tau2_q: np.ndarray,
+    kernel_type: str = 'separable_squared_exponential',
 ) -> Tuple[np.ndarray, np.ndarray]:
     """2-layer posterior prediction: Z -> Q -> Y (stacking latent means)."""
     Z_train = _as_2d(X_train @ W)
@@ -242,16 +197,16 @@ def predict_dgp_2layer_single_sample(
             Z_new[:, [d]], Z_train[:, [d]], Q_train[:, d],
             theta=theta_q_vec[d],
             g=g_q_vec[d],
-            tau2=tau2_q_vec[d]
+            tau2=tau2_q_vec[d], kernel_type=kernel_type,
         )
         Q_new[:, d] = mu_q_d
 
-    theta_y_vec = _as_vector(theta_y, D, default=1.0)
+    theta_y_vec = lengthscale_values(theta_y,D,kernel_type)
     mu_y, cov_y = _gp_conditional(
         Q_new, Q_train, Y_train,
         theta=theta_y_vec,
         g=_as_scalar(g_y, default=0.0),
-        tau2=_as_scalar(tau2_y)
+        tau2=_as_scalar(tau2_y), kernel_type=kernel_type,
     )
     return mu_y, cov_y
 
@@ -271,7 +226,8 @@ def predict_dgp_3layer_single_sample(
     tau2_q: np.ndarray,
     theta_r: np.ndarray,
     g_r: np.ndarray,
-    tau2_r: np.ndarray
+    tau2_r: np.ndarray,
+    kernel_type: str = 'separable_squared_exponential',
 ) -> Tuple[np.ndarray, np.ndarray]:
     """3-layer posterior prediction: Z -> R -> Q -> Y (stacking latent means)."""
     Z_train = _as_2d(X_train @ W)
@@ -293,7 +249,7 @@ def predict_dgp_3layer_single_sample(
             Z_new[:, [d]], Z_train[:, [d]], R_train[:, d],
             theta=theta_r_vec[d],
             g=g_r_vec[d],
-            tau2=tau2_r_vec[d]
+            tau2=tau2_r_vec[d], kernel_type=kernel_type,
         )
         R_new[:, d] = mu_r_d
 
@@ -303,16 +259,16 @@ def predict_dgp_3layer_single_sample(
             R_new[:, [d]], R_train[:, [d]], Q_train[:, d],
             theta=theta_q_vec[d],
             g=g_q_vec[d],
-            tau2=tau2_q_vec[d]
+            tau2=tau2_q_vec[d], kernel_type=kernel_type,
         )
         Q_new[:, d] = mu_q_d
 
-    theta_y_vec = _as_vector(theta_y, D, default=1.0)
+    theta_y_vec = lengthscale_values(theta_y,D,kernel_type)
     mu_y, cov_y = _gp_conditional(
         Q_new, Q_train, Y_train,
         theta=theta_y_vec,
         g=_as_scalar(g_y, default=0.0),
-        tau2=_as_scalar(tau2_y)
+        tau2=_as_scalar(tau2_y), kernel_type=kernel_type,
     )
     return mu_y, cov_y
 
@@ -374,131 +330,38 @@ def _projection_chains_for_W(W_chains: List[np.ndarray], max_components: int = 1
 # =============================================================================
 
 def compute_loglikelihood_layer_Dgeneral(Z: np.ndarray, Y_or_Q: np.ndarray, theta: np.ndarray,
-                                         g: np.ndarray, tau2, D: int) -> float:
-    """
-    Compute log-likelihood for a single layer (D>1).
-    
-    CRITICAL: For D>1, compute per dimension and SUM!
-    
-    Args:
-        Z: Inputs (n, D)
-        Y_or_Q: Outputs (n, D) or (n,) if Y layer
-        theta: Lengthscale vector (D,)
-        g: Nugget vector (D,) or scalar
-        tau2: Noise variance (scalar or vector)
-        D: Dimension
-        
-    Returns:
-        Log-likelihood value (sum over dimensions)
-    """
-    n = Z.shape[0]
-    
-    # If Y (response), just one dimension
-    if Y_or_Q.ndim == 1 or Y_or_Q.shape[1] == 1:
-        # Single output - use first dimension's parameters
-        Y_or_Q = Y_or_Q.reshape(-1, 1)
-        Z_use = Z if Z.shape[1] == Y_or_Q.shape[1] else Z
-        # Handle theta: for separable kernels with D>1, need full vector
-        # For isotropic kernels, use scalar
-        if np.isscalar(theta):
-            theta_use = theta
-        elif hasattr(theta, '__len__'):
-            # For separable kernels, need full theta vector of length D
-            if len(theta) == D:
-                theta_use = theta
-            else:
-                # If theta is shorter, pad or use first element
-                theta_use = theta[0] if len(theta) > 0 else 1.0
-        else:
-            theta_use = 1.0  # Default fallback
-        # For separable kernels, covar_sep expects theta to be vector of length D
-        # Ensure theta_use is a vector of length D
-        if np.isscalar(theta_use) or (hasattr(theta_use, '__len__') and len(theta_use) == 1):
-            # If scalar, convert to vector of length D
-            theta_use = np.full(D, theta_use if np.isscalar(theta_use) else theta_use[0])
-        elif hasattr(theta_use, '__len__') and len(theta_use) != D:
-            # If length doesn't match D, pad or truncate
-            if len(theta_use) < D:
-                theta_use = np.concatenate([theta_use, np.full(D - len(theta_use), theta_use[0])])
-            else:
-                theta_use = theta_use[:D]
-        K = covar_sep(Z_use, theta_use, 
-                     g if np.isscalar(g) else g[0])
-        
-        try:
-            Ki = np.linalg.pinv(K)
-            sign, logdet_K = np.linalg.slogdet(K)
-            if sign <= 0:
-                return -np.inf
-            
-            tau2_use = _as_scalar(tau2, default=1.0)
-            loglik = -0.5 * (
-                logdet_K +
-                (Y_or_Q.T @ Ki @ Y_or_Q).item() / tau2_use +
-                n * np.log(2 * np.pi * tau2_use)
-            )
-            return loglik
-        except:
-            return -np.inf
-    
-    # For Q or R with D>1: LOOP over dimensions and SUM
-    loglikelihood_total = 0.0
-    
-    for k in range(D):
-        # Handle theta: ensure it's a vector of length D, use first element if scalar
-        if np.isscalar(theta) or (hasattr(theta, '__len__') and len(theta) == 1):
-            theta_k = theta if np.isscalar(theta) else theta[0]
-        elif hasattr(theta, '__len__') and len(theta) > k:
-            theta_k = theta[k]
-        else:
-            theta_k = theta[0] if hasattr(theta, '__len__') and len(theta) > 0 else 1.0
-        
-        # Handle g: ensure it's a scalar or vector
-        if np.isscalar(g) or (hasattr(g, '__len__') and len(g) == 1):
-            g_k = g if np.isscalar(g) else g[0]
-        elif hasattr(g, '__len__') and len(g) > k:
-            g_k = g[k]
-        else:
-            g_k = g[0] if hasattr(g, '__len__') and len(g) > 0 else 0.01
-        
-        # Handle tau2: scalar or per-dimension vector
-        if np.isscalar(tau2) or (hasattr(tau2, '__len__') and len(np.atleast_1d(tau2)) == 1):
-            tau2_k = _as_scalar(tau2, default=1.0)
-        else:
-            tau2_arr = np.asarray(tau2, dtype=float).reshape(-1)
-            tau2_k = float(tau2_arr[k]) if k < tau2_arr.size else float(tau2_arr[0])
+                                         g: np.ndarray, tau2, D: int,
+                                         kernel_type: str = 'separable_squared_exponential') -> float:
+    """Score Y once or sum one Gaussian log density per latent column.
 
-        # Use scalar covariance for this dimension
-        Z_k = Z[:, k:k+1]
-        Q_k = Y_or_Q[:, k:k+1]
-        
-        K = covar_sep(Z_k, theta_k, g_k)
-        
-        try:
-            Ki = np.linalg.pinv(K)
-            sign, logdet_K = np.linalg.slogdet(K)
-            
-            if sign > 0:
-                loglik_k = -0.5 * (
-                    logdet_K +
-                    (Q_k.T @ Ki @ Q_k).item() / tau2_k +
-                    n * np.log(2 * np.pi * tau2_k)
-                )
-                loglikelihood_total += loglik_k
-        except:
-            pass
-    
-    return loglikelihood_total
+    The fitted latent GPs use corresponding input/output columns, so
+    p(Q_j | XW) uses (XW)[:,j], and p(Q_j | R) uses R[:,j].
+    """
+    Z = _as_2d(Z)
+    outputs = _as_2d(Y_or_Q)
+    if outputs.shape[1] == 1:
+        theta_y = lengthscale_values(theta,Z.shape[1],kernel_type)
+        return log_likelihood_gp(_as_scalar(g),Z,outputs[:,0],theta_y,
+                                 _as_scalar(tau2),kernel_type=kernel_type)
+    theta_vec = _as_vector(theta,D)
+    g_vec = _as_vector(g,D,default=0.)
+    tau_vec = _as_vector(tau2,D)
+    return sum(log_likelihood_gp(g_vec[k],Z[:,[k]],outputs[:,k],np.array([theta_vec[k]]),
+                                 tau_vec[k],kernel_type=kernel_type) for k in range(D))
 
 
 def Bayesian_Metrics_with_quantiles(samples: Dict, X_train: np.ndarray, Y_train: np.ndarray,
                                    X_test: np.ndarray, Y_test: np.ndarray,
                                    layer: int = 1,
-                                   quantiles: List[float] = [0.025, 0.975]) -> Dict:
+                                   quantiles: List[float] = [0.025, 0.975],
+                                   kernel_type: str = 'separable_squared_exponential',
+                                   response_mean: float = 0., response_scale: float = 1.) -> Dict:
     """
-    Compute Bayesian metrics with CORRECT BIC for multi-layer models (D>1).
+    Apply the D=1 metric definitions and aggregation to D>1 predictions.
     
-    CRITICAL: For D>1, log-likelihoods computed PER DIMENSION and SUMMED!
+    Latent-output log-likelihoods are summed across outputs and layers.
+    Deep-model BIC counts W entries, latent lengthscales, and the outer GP
+    hyperparameters using the selected kernel's lengthscale dimension.
     
     Args:
         samples: Dictionary of MCMC samples
@@ -533,16 +396,16 @@ def Bayesian_Metrics_with_quantiles(samples: Dict, X_train: np.ndarray, Y_train:
             # 1-Layer
             g_y_i = _as_scalar(_sample_array(samples, 'g_y', 'g')[i], default=0.0)
             theta_y_i = _sample_array(samples, 'theta_D_y', 'theta_y', 'theta_D')[i]
-            theta_y_vec = _as_vector(theta_y_i, D, default=1.0)
+            theta_y_vec = lengthscale_values(theta_y_i,D,kernel_type)
 
             pred_mean, pred_cov = predict_gp_single_sample(
-                X_test, X_train, Y_train, W_i, theta_y_vec, g_y_i, tau2_y_i
+                X_test, X_train, Y_train, W_i, theta_y_vec, g_y_i, tau2_y_i,kernel_type=kernel_type,
             )
             
             # BIC: Y layer only
             Z_train = _as_2d(X_train @ W_i)
             loglik_y = compute_loglikelihood_layer_Dgeneral(
-                Z_train, Y_train, theta_y_vec, g_y_i, tau2_y_i, D
+                Z_train, Y_train, theta_y_vec, g_y_i, tau2_y_i, D,kernel_type=kernel_type,
             )
             
             # Parameter count: p*D + tau2 + theta(D) + g + extra
@@ -558,7 +421,7 @@ def Bayesian_Metrics_with_quantiles(samples: Dict, X_train: np.ndarray, Y_train:
             g_q_i = _sample_array(samples, 'g_q')[i] if 'g_q' in samples else np.zeros(D)
             tau2_q_i = _sample_array(samples, 'tau2_q')[i] if 'tau2_q' in samples else np.ones(D)
 
-            theta_y_vec = _as_vector(theta_y_i, D, default=1.0)
+            theta_y_vec = lengthscale_values(theta_y_i,D,kernel_type)
             theta_q_vec = _as_vector(theta_q_i, D, default=1.0)
             g_q_vec = _as_vector(g_q_i, D, default=0.0)
             tau2_q_vec = _as_vector(tau2_q_i, D, default=1.0)
@@ -567,23 +430,23 @@ def Bayesian_Metrics_with_quantiles(samples: Dict, X_train: np.ndarray, Y_train:
                 X_test, X_train, Y_train,
                 W=W_i, Q_train=Q_i,
                 theta_y=theta_y_vec, g_y=g_y_i, tau2_y=tau2_y_i,
-                theta_q=theta_q_vec, g_q=g_q_vec, tau2_q=tau2_q_vec
+                theta_q=theta_q_vec, g_q=g_q_vec, tau2_q=tau2_q_vec,kernel_type=kernel_type,
             )
             
             Z_train = _as_2d(X_train @ W_i)
             
             # Q layer: Q | Z (D dimensions, loop and sum)
             loglik_q = compute_loglikelihood_layer_Dgeneral(
-                Z_train, Q_i, theta_q_vec, g_q_vec, tau2_q_vec, D
+                Z_train, Q_i, theta_q_vec, g_q_vec, tau2_q_vec, D,kernel_type=kernel_type,
             )
             
             # Y layer: Y | Q
             loglik_y = compute_loglikelihood_layer_Dgeneral(
-                Q_i, Y_train, theta_y_vec, g_y_i, tau2_y_i, D
+                Q_i, Y_train, theta_y_vec, g_y_i, tau2_y_i, D,kernel_type=kernel_type,
             )
             
-            # Parameter count: varies with D
-            k = 42 if D > 1 else (p * D + 1 + 3)  # From notebooks
+            # pD + D theta_q + tau2_y/g_y + kernel-dependent theta_y count.
+            k = bic_parameter_count(p,D,2,kernel_type)
             BIC_samples[i] = loglik_y + loglik_q - 0.5 * k * np.log(n_train)
             
         else:  # layer == 3
@@ -599,7 +462,7 @@ def Bayesian_Metrics_with_quantiles(samples: Dict, X_train: np.ndarray, Y_train:
             tau2_q_i = _sample_array(samples, 'tau2_q')[i] if 'tau2_q' in samples else np.ones(D)
             tau2_r_i = _sample_array(samples, 'tau2_r')[i] if 'tau2_r' in samples else np.ones(D)
 
-            theta_y_vec = _as_vector(theta_y_i, D, default=1.0)
+            theta_y_vec = lengthscale_values(theta_y_i,D,kernel_type)
             theta_q_vec = _as_vector(theta_q_i, D, default=1.0)
             g_q_vec = _as_vector(g_q_i, D, default=0.0)
             theta_r_vec = _as_vector(theta_r_i, D, default=1.0)
@@ -612,30 +475,33 @@ def Bayesian_Metrics_with_quantiles(samples: Dict, X_train: np.ndarray, Y_train:
                 W=W_i, R_train=R_i, Q_train=Q_i,
                 theta_y=theta_y_vec, g_y=g_y_i, tau2_y=tau2_y_i,
                 theta_q=theta_q_vec, g_q=g_q_vec, tau2_q=tau2_q_vec,
-                theta_r=theta_r_vec, g_r=g_r_vec, tau2_r=tau2_r_vec
+                theta_r=theta_r_vec, g_r=g_r_vec, tau2_r=tau2_r_vec,kernel_type=kernel_type,
             )
             
             Z_train = _as_2d(X_train @ W_i)
             
             # R layer: R | Z
             loglik_r = compute_loglikelihood_layer_Dgeneral(
-                Z_train, R_i, theta_r_vec, g_r_vec, tau2_r_vec, D
+                Z_train, R_i, theta_r_vec, g_r_vec, tau2_r_vec, D,kernel_type=kernel_type,
             )
             
             # Q layer: Q | R
             loglik_q = compute_loglikelihood_layer_Dgeneral(
-                R_i, Q_i, theta_q_vec, g_q_vec, tau2_q_vec, D
+                R_i, Q_i, theta_q_vec, g_q_vec, tau2_q_vec, D,kernel_type=kernel_type,
             )
             
             # Y layer: Y | Q
             loglik_y = compute_loglikelihood_layer_Dgeneral(
-                Q_i, Y_train, theta_y_vec, g_y_i, tau2_y_i, D
+                Q_i, Y_train, theta_y_vec, g_y_i, tau2_y_i, D,kernel_type=kernel_type,
             )
             
-            # Parameter count
-            k = 82 if D > 2 else 42 if D > 1 else 6  # From notebooks
+            # pD + D theta_r + D theta_q + outer GP hyperparameters.
+            k = bic_parameter_count(p,D,3,kernel_type)
             BIC_samples[i] = loglik_y + loglik_q + loglik_r - 0.5 * k * np.log(n_train)
         
+        if response_mean!=0. or response_scale!=1.:
+            pred_mean,pred_cov=restore_predictive_moments(pred_mean,pred_cov,response_mean,response_scale)
+            BIC_samples[i] -= n_train*np.log(response_scale)
         pred_cov = _stabilize_covariance(pred_cov)
         pred_var = np.clip(np.diag(pred_cov), 1e-12, None)
         y_pred_samples[:, i] = pred_mean
@@ -690,6 +556,7 @@ def Bayesian_Metrics_with_quantiles(samples: Dict, X_train: np.ndarray, Y_train:
     
     return {
         'y_pred_samples': y_pred_samples,
+        'y_pred_var_samples': y_pred_var_samples,
         'y_pred_mean': y_pred_mean,
         'y_pred_std': y_pred_std,
         'y_pred_var': y_pred_var,
@@ -813,244 +680,13 @@ def heidelberg_welch_test(chain: np.ndarray, alpha: float = 0.05) -> Dict:
 # Visualization Functions for D>1
 # =============================================================================
 
-def plot_trace(chains: List[np.ndarray], param_name: str, save_path: Optional[str] = None):
-    """Trace plot for multiple chains (handles vectors)."""
-    fig, ax = plt.subplots(figsize=(12, 6))
-    
-    colors = ['black', 'blue', 'red', 'green', 'purple']
-    
-    # Check if parameter is vector
-    if chains[0].ndim > 1:
-        D = chains[0].shape[1]
-        for d in range(D):
-            for i, chain in enumerate(chains):
-                color = colors[i % len(colors)]
-                ax.plot(chain[:, d], color=color, alpha=0.5, linewidth=0.8, 
-                       label=f'Chain {i+1}, dim {d+1}' if d == 0 or i == 0 else '')
-    else:
-        for i, chain in enumerate(chains):
-            color = colors[i % len(colors)]
-            ax.plot(chain, color=color, alpha=0.7, linewidth=0.8, label=f'Chain {i+1}')
-    
-    ax.set_xlabel('Iteration', fontsize=14)
-    ax.set_ylabel(f'{param_name}', fontsize=14)
-    ax.set_title(f'Trace Plot: {param_name}', fontsize=16, fontweight='bold')
-    ax.legend(fontsize=10)
-    ax.grid(True, alpha=0.3)
-    
-    plt.tight_layout()
-    if save_path:
-        plt.savefig(save_path, dpi=300, bbox_inches='tight')
-    plt.close()
-
-
-def plot_density(chains: List[np.ndarray], param_name: str, save_path: Optional[str] = None):
-    """Density plot with mean and median (handles vectors)."""
-    # If vector, plot each dimension separately
-    if chains[0].ndim > 1:
-        D = chains[0].shape[1]
-        fig, axes = plt.subplots(1, D, figsize=(8*D, 6))
-        if D == 1:
-            axes = [axes]
-        
-        for d in range(D):
-            ax = axes[d]
-            all_samples = np.concatenate([c[:, d] for c in chains])
-            
-            ax.hist(all_samples, bins=50, density=True, alpha=0.6, 
-                   color='skyblue', edgecolor='black')
-            
-            from scipy.stats import gaussian_kde
-            kde = gaussian_kde(all_samples)
-            x_range = np.linspace(all_samples.min(), all_samples.max(), 200)
-            ax.plot(x_range, kde(x_range), color='blue', linewidth=2)
-            
-            mean_val = np.mean(all_samples)
-            median_val = np.median(all_samples)
-            
-            ax.axvline(mean_val, color='red', linestyle='--', linewidth=2, 
-                      label=f'Mean = {mean_val:.4f}')
-            ax.axvline(median_val, color='green', linestyle='--', linewidth=2, 
-                      label=f'Median = {median_val:.4f}')
-            
-            ax.set_xlabel(f'{param_name}[{d+1}]', fontsize=14)
-            ax.set_ylabel('Density', fontsize=14)
-            ax.set_title(f'Posterior Density: {param_name}[{d+1}]', fontsize=14)
-            ax.legend(fontsize=10)
-            ax.grid(True, alpha=0.3)
-        
-        plt.tight_layout()
-        if save_path:
-            plt.savefig(save_path, dpi=300, bbox_inches='tight')
-        plt.close()
-    else:
-        # Scalar case (same as D=1)
-        fig, ax = plt.subplots(figsize=(10, 6))
-        all_samples = np.concatenate(chains)
-        
-        ax.hist(all_samples, bins=50, density=True, alpha=0.6, 
-               color='skyblue', edgecolor='black')
-        
-        from scipy.stats import gaussian_kde
-        kde = gaussian_kde(all_samples)
-        x_range = np.linspace(all_samples.min(), all_samples.max(), 200)
-        ax.plot(x_range, kde(x_range), color='blue', linewidth=2)
-        
-        mean_val = np.mean(all_samples)
-        median_val = np.median(all_samples)
-        
-        ax.axvline(mean_val, color='red', linestyle='--', linewidth=2, 
-                  label=f'Mean = {mean_val:.4f}')
-        ax.axvline(median_val, color='green', linestyle='--', linewidth=2, 
-                  label=f'Median = {median_val:.4f}')
-        
-        ax.set_xlabel(param_name, fontsize=14)
-        ax.set_ylabel('Density', fontsize=14)
-        ax.set_title(f'Posterior Density: {param_name}', fontsize=16, fontweight='bold')
-        ax.legend(fontsize=10)
-        ax.grid(True, alpha=0.3)
-        
-        plt.tight_layout()
-        if save_path:
-            plt.savefig(save_path, dpi=300, bbox_inches='tight')
-        plt.close()
-
-
-def plot_autocorrelation(chain: np.ndarray, param_name: str, max_lag: int = 50,
-                        save_path: Optional[str] = None):
-    """Autocorrelation plot (handles vectors)."""
-    # For vectors, plot each dimension
-    if chain.ndim > 1:
-        D = chain.shape[1]
-        fig, axes = plt.subplots(1, D, figsize=(8*D, 6))
-        if D == 1:
-            axes = [axes]
-        
-        for d in range(D):
-            ax = axes[d]
-            acf_values = []
-            for lag in range(max_lag + 1):
-                if lag == 0:
-                    acf_values.append(1.0)
-                else:
-                    if len(chain[:, d]) > lag:
-                        acf = np.corrcoef(chain[:-lag, d], chain[lag:, d])[0, 1]
-                        acf_values.append(acf)
-                    else:
-                        acf_values.append(0.0)
-            
-            ax.bar(range(len(acf_values)), acf_values, color='steelblue', alpha=0.7)
-            ax.axhline(0, color='black', linestyle='-', linewidth=0.8)
-            ax.axhline(1.96/np.sqrt(len(chain)), color='red', linestyle='--')
-            ax.axhline(-1.96/np.sqrt(len(chain)), color='red', linestyle='--')
-            
-            ax.set_xlabel('Lag', fontsize=14)
-            ax.set_ylabel('Autocorrelation', fontsize=14)
-            ax.set_title(f'ACF: {param_name}[{d+1}]', fontsize=14)
-            ax.grid(True, alpha=0.3)
-        
-        plt.tight_layout()
-        if save_path:
-            plt.savefig(save_path, dpi=300, bbox_inches='tight')
-        plt.close()
-    else:
-        # Scalar (same as D=1)
-        fig, ax = plt.subplots(figsize=(10, 6))
-        
-        acf_values = []
-        for lag in range(max_lag + 1):
-            if lag == 0:
-                acf_values.append(1.0)
-            else:
-                if len(chain) > lag:
-                    acf = np.corrcoef(chain[:-lag], chain[lag:])[0, 1]
-                    acf_values.append(acf)
-        
-        ax.bar(range(len(acf_values)), acf_values, color='steelblue', alpha=0.7)
-        ax.axhline(0, color='black', linestyle='-', linewidth=0.8)
-        ax.axhline(1.96/np.sqrt(len(chain)), color='red', linestyle='--', label='95% CI')
-        ax.axhline(-1.96/np.sqrt(len(chain)), color='red', linestyle='--')
-        
-        ax.set_xlabel('Lag', fontsize=14)
-        ax.set_ylabel('Autocorrelation', fontsize=14)
-        ax.set_title(f'Autocorrelation: {param_name}', fontsize=16, fontweight='bold')
-        ax.legend(fontsize=10)
-        ax.grid(True, alpha=0.3)
-        
-        plt.tight_layout()
-        if save_path:
-            plt.savefig(save_path, dpi=300, bbox_inches='tight')
-        plt.close()
-
-
-def plot_W_trace_multichain(chains_W: List[np.ndarray], save_path: Optional[str] = None):
-    """Trace plot for W matrix (all elements, multiple chains)."""
-    p, D = chains_W[0].shape[1], chains_W[0].shape[2]
-    n_plots = min(p * D, 12)  # Limit to 12 plots
-    
-    fig, axes = plt.subplots(n_plots, 1, figsize=(12, 2*n_plots))
-    if n_plots == 1:
-        axes = [axes]
-    
-    colors = ['black', 'blue', 'red', 'green']
-    
-    idx = 0
-    for i in range(p):
-        for j in range(D):
-            if idx >= n_plots:
-                break
-            
-            ax = axes[idx]
-            
-            for chain_id, chain_W in enumerate(chains_W):
-                W_ij = chain_W[:, i, j]
-                ax.plot(W_ij, color=colors[chain_id % len(colors)], 
-                       alpha=0.7, linewidth=0.8, label=f'Chain {chain_id+1}')
-            
-            ax.set_ylabel(f'W_{i+1}{j+1}', fontsize=10)
-            ax.grid(True, alpha=0.3)
-            if idx == 0:
-                ax.legend(fontsize=8, ncol=len(chains_W))
-            
-            idx += 1
-        if idx >= n_plots:
-            break
-    
-    axes[-1].set_xlabel('Iteration', fontsize=12)
-    plt.suptitle(f'Trace Plots: W Matrix (p×D={p}×{D}, showing first {n_plots})', 
-                fontsize=14, fontweight='bold')
-    plt.tight_layout()
-    if save_path:
-        plt.savefig(save_path, dpi=300, bbox_inches='tight')
-    plt.close()
-
+# Diagnostic plot functions are imported from BDR_plot above.
 
 def plot_actual_vs_predicted(y_true: np.ndarray, y_pred: np.ndarray,
                              ci_bounds: np.ndarray, save_path: Optional[str] = None):
-    """Actual vs predicted plot with confidence intervals."""
-    fig, ax = plt.subplots(figsize=(10, 10))
-    
-    errors = np.array([
-        y_pred - ci_bounds[:, 0],
-        ci_bounds[:, 1] - y_pred
-    ])
-    
-    ax.errorbar(y_true, y_pred, yerr=errors, fmt='o', alpha=0.5, capsize=3)
-    
-    min_val = min(y_true.min(), y_pred.min())
-    max_val = max(y_true.max(), y_pred.max())
-    ax.plot([min_val, max_val], [min_val, max_val], 'r--', linewidth=2)
-    
-    ax.set_xlabel('Actual', fontsize=14)
-    ax.set_ylabel('Predicted', fontsize=14)
-    ax.set_title('Predicted vs Actual', fontsize=16, fontweight='bold')
-    ax.grid(True, alpha=0.3)
-    ax.set_aspect('equal')
-    
-    plt.tight_layout()
-    if save_path:
-        plt.savefig(save_path, dpi=300, bbox_inches='tight')
-    plt.close()
+    """Compatibility wrapper using the common figure presentation."""
+    from BDR_plot import plot_actual_vs_predicted as shared_prediction_plot
+    return shared_prediction_plot(y_true, y_pred, ci_bounds, save_path=save_path)
 
 
 # =============================================================================
@@ -1093,7 +729,9 @@ class MultiChainSampler:
                  g_init: Optional[float] = None,
                  theta_init: Optional[Union[float, np.ndarray]] = None,
                  mv_sampler: str = "python",
-                 rstiefel_rscol: Optional[int] = None):
+                 rstiefel_rscol: Optional[int] = None,
+                 lambda_sampler: str = "slice_laplace",
+                 sampler_options: Optional[Dict] = None):
         """
         Initialize multi-chain sampler for D>1.
         
@@ -1114,6 +752,7 @@ class MultiChainSampler:
             prior_V: Prior for V (D, D), default: zeros
             mv_sampler: Backend for M/V Gibbs updates: 'python' or 'rstiefel'
             rstiefel_rscol: Optional number of columns for rstiefel simultaneous updates
+            lambda_sampler: 'slice_laplace' (coordinate-wise slice sampling)
         """
         if D < 2:
             raise ValueError("This module is for D>1. For D=1, use multichain_sampler_D1.py")
@@ -1134,6 +773,8 @@ class MultiChainSampler:
         self.kernel_type = kernel_type
         self.mv_sampler = mv_sampler
         self.rstiefel_rscol = rstiefel_rscol
+        self.lambda_sampler = lambda_sampler
+        self.sampler_options = dict(sampler_options or {})
         self.prior_M = prior_M
         self.prior_V = prior_V
 
@@ -1157,6 +798,7 @@ class MultiChainSampler:
         self.chains_samples = []
         self.chains_metrics = []
         self.computation_times = []
+        self.chains_timing = []
     
     def run_chains(self, Y_train: np.ndarray, X_train: np.ndarray,
                   Y_test: np.ndarray, X_test: np.ndarray,
@@ -1178,7 +820,7 @@ class MultiChainSampler:
                 print(f"Chain {chain_id + 1}/{self.n_chains}")
                 print(f"{'='*70}")
             
-            start_time = time.time()
+            start_time = time.perf_counter()
             
             # Select sampler
             if self.layer == 1:
@@ -1203,7 +845,9 @@ class MultiChainSampler:
                     g_y_init=self.g_y_init,
                     theta_y_init=self.theta_y_init,
                     mv_sampler=self.mv_sampler,
-                    rstiefel_rscol=self.rstiefel_rscol
+                    rstiefel_rscol=self.rstiefel_rscol,
+                    lambda_sampler=self.lambda_sampler,
+                    sampler_options=self.sampler_options,
                 )
             elif self.layer == 2:
                 sampler = GibbsSampler2Layer(
@@ -1231,7 +875,9 @@ class MultiChainSampler:
                     theta_q_init=self.theta_q_init,
                     Q_init=self.Q_init,
                     mv_sampler=self.mv_sampler,
-                    rstiefel_rscol=self.rstiefel_rscol
+                    rstiefel_rscol=self.rstiefel_rscol,
+                    lambda_sampler=self.lambda_sampler,
+                    sampler_options=self.sampler_options,
                 )
             else:
                 sampler = GibbsSampler3Layer(
@@ -1263,17 +909,29 @@ class MultiChainSampler:
                     Q_init=self.Q_init,
                     R_init=self.R_init,
                     mv_sampler=self.mv_sampler,
-                    rstiefel_rscol=self.rstiefel_rscol
+                    rstiefel_rscol=self.rstiefel_rscol,
+                    lambda_sampler=self.lambda_sampler,
+                    sampler_options=self.sampler_options,
                 )
             
             samples = sampler.run(verbose=verbose)
+            self.chains_timing.append({
+                "chain": chain_id + 1,
+                "lambda_sampler": self.lambda_sampler,
+                **sampler.timing.as_dict(),
+            })
             
+            if getattr(self, 'sampling_only', False):
+                complete_chain(self, samples, chain_id + 1, start_time)
+                continue
+
             # Compute predictions and metrics
             metrics = Bayesian_Metrics_with_quantiles(
-                samples, X_train, Y_train, X_test, Y_test, layer=self.layer
+                samples, X_train, Y_train, X_test, Y_test, layer=self.layer,kernel_type=self.kernel_type,
+                response_mean=getattr(self,'response_mean',0.),response_scale=getattr(self,'response_scale',1.),
             )
             
-            elapsed_time = time.time() - start_time
+            elapsed_time = time.perf_counter() - start_time
             
             self.chains_samples.append(samples)
             self.chains_metrics.append(metrics)
@@ -1291,6 +949,9 @@ class MultiChainSampler:
             print("All chains complete!")
             print("="*70)
         
+        if getattr(self, 'sampling_only', False):
+            return sampling_result(self)
+
         return self.compute_summary()
     
     def compute_summary(self) -> Dict:
@@ -1389,8 +1050,10 @@ class MultiChainSampler:
         
         results = {
             'chains_samples': self.chains_samples,
+            'lambda_sampler': self.lambda_sampler,
             'chains_metrics': self.chains_metrics,
             'computation_times': self.computation_times,
+            'chains_timing': self.chains_timing,
             'convergence': convergence_dict,
             'metrics_summary': {
                 'rmspe': get_summary(all_rmspe),
@@ -1411,84 +1074,18 @@ class MultiChainSampler:
         
         return results
     
-    def create_all_diagnostics(self, output_dir: str = './plots'):
-        """Create all diagnostic plots."""
-        import os
-        from BDR_plot import (  # type: ignore[import]
-            plot_trace as bdr_plot_trace,
-            plot_density as bdr_plot_density,
-            plot_autocorrelation as bdr_plot_autocorrelation,
-            plot_W_trace_multichain as bdr_plot_W_trace_multichain,
-            plot_W_projection_trace_multichain as bdr_plot_W_projection_trace_multichain,
-            plot_actual_vs_predicted as bdr_plot_actual_vs_predicted,
-        )
-
-        os.makedirs(output_dir, exist_ok=True)
-
-        parameter_specs = [
-            ('tau2_y', ('tau2_y', 'tau2')),
-            ('g_y', ('g_y', 'g')),
-            ('theta_y', ('theta_D_y', 'theta_D', 'theta_y')),
-        ]
-        if self.layer >= 2:
-            parameter_specs.extend([
-                ('g_q', ('g_q',)),
-                ('theta_q', ('theta_q',)),
-            ])
-        if self.layer >= 3:
-            parameter_specs.extend([
-                ('g_r', ('g_r',)),
-                ('theta_r', ('theta_r',)),
-            ])
-        component_parameter_specs = [
-            ('Lambda', ('Lambda',)),
-            ('M', ('M',)),
-            ('V', ('V',)),
-        ]
-        if self.layer >= 2:
-            component_parameter_specs.append(('Q', ('Q',)))
-        if self.layer >= 3:
-            component_parameter_specs.append(('R', ('R',)))
-
-        for param_name, keys in parameter_specs:
-            chains = [_sample_array(s, *keys) for s in self.chains_samples]
-            bdr_plot_trace(chains, param_name, f'{output_dir}/trace_{param_name}_D{self.D}.png')
-            bdr_plot_density(chains, param_name, f'{output_dir}/density_{param_name}_D{self.D}.png')
-            bdr_plot_autocorrelation(
-                chains[0],
-                param_name,
-                save_path=f'{output_dir}/acf_{param_name}_D{self.D}.png'
-            )
-
-        for param_name, keys in component_parameter_specs:
-            chains = _diagnostic_chains_for_keys(self.chains_samples, keys)
-            bdr_plot_trace(chains, param_name, f'{output_dir}/trace_{param_name}_D{self.D}.png')
-            bdr_plot_density(chains, param_name, f'{output_dir}/density_{param_name}_D{self.D}.png')
-            bdr_plot_autocorrelation(
-                chains[0],
-                param_name,
-                save_path=f'{output_dir}/acf_{param_name}_D{self.D}.png'
-            )
-        
-        # W trace
-        W_chains = [s['W'] for s in self.chains_samples]
-        W_component_chains = _diagnostic_chains_for_keys(self.chains_samples, ('W',))
-        WWT_component_chains = _projection_chains_for_W(W_chains)
-        bdr_plot_W_trace_multichain(W_chains, save_path=f'{output_dir}/trace_W_D{self.D}.png')
-        bdr_plot_W_projection_trace_multichain(W_chains, save_path=f'{output_dir}/trace_WWT_D{self.D}.png')
-        bdr_plot_density(W_component_chains, 'W', save_path=f'{output_dir}/density_W_D{self.D}.png')
-        bdr_plot_autocorrelation(W_component_chains[0], 'W', save_path=f'{output_dir}/acf_W_D{self.D}.png')
-        bdr_plot_density(WWT_component_chains, 'WWT', save_path=f'{output_dir}/density_WWT_D{self.D}.png')
-        bdr_plot_autocorrelation(WWT_component_chains[0], 'WWT', save_path=f'{output_dir}/acf_WWT_D{self.D}.png')
-        
-        # Predictions
-        metrics = self.chains_metrics[0]
-        bdr_plot_actual_vs_predicted(
-            self.Y_test, metrics['y_pred_mean'], metrics['y_pred_quantiles'],
-            save_path=f'{output_dir}/pred_vs_actual_D{self.D}.png'
-        )
-        
-        print(f"\nAll diagnostic plots saved to: {output_dir}/")
+    def create_all_diagnostics(self, output_dir: str = './plots', *, include_metrics=True):
+        """Save every parameter component and the existing predictions consistently."""
+        from BDR_matrix_entry_plots import write_matrix_entry_plots
+        from BDR_result_plots import write_result_plots
+        self.matrix_entry_plot_files = write_matrix_entry_plots(self.chains_samples, output_dir)
+        from BDR_timing_plots import write_sampling_timing_plots
+        self.timing_plot_files = write_sampling_timing_plots(
+            {'chains_timing': getattr(self, 'chains_timing', [])}, output_dir)
+        write_result_plots({'chains_metrics': self.chains_metrics,
+                            'chains_timing':getattr(self,'chains_timing',[])}, output_dir,
+                           y_test=self.Y_test, legacy_prediction=f'pred_vs_actual_D{self.D}.png',
+                           include_metrics=include_metrics)
 
 
 if __name__ == "__main__":

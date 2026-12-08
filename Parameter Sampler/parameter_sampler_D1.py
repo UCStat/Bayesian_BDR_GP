@@ -20,6 +20,10 @@ from scipy.special import gammaln, ive
 from scipy.linalg import svd, qr, null_space
 import warnings
 from typing import Tuple, Optional, Dict, Union
+from two_layer_q_ess import sample_two_layer_q
+from three_layer_qr_ess import sample_r as sample_three_layer_r, sample_q as sample_three_layer_q
+from gp_numerics import regularize_gp_covariance
+from sampling_timing import record_acceptance
 
 # Add path for covariance module
 import sys
@@ -236,16 +240,16 @@ def rmf_matrix_gibbs(M: np.ndarray, Xn: np.ndarray, rscol: Optional[int] = None)
         New sample from MF distribution
     """
     if rscol is None:
-        rscol = max(2, min(round(np.log(M.shape[0])), M.shape[1]))
+        rscol = min(M.shape[1], max(2, round(np.log(M.shape[0]))))
     
     U, S, Vt = svd(M, full_matrices=False)
     H = U[:, :M.shape[1]] @ np.diag(S)
-    Yn = Xn @ Vt
+    Yn = Xn @ Vt.T
     m, R = H.shape
     
-    for _ in range(round(R / rscol)):
+    for _ in range(max(1, int(np.ceil(R / rscol)))):
         rn = np.random.choice(np.arange(R), rscol, replace=False)
-        Nn = NullC(np.delete(Yn, -rn, axis=1))
+        Nn = NullC(np.delete(Yn, rn, axis=1))
         yn = rmf_matrix(Nn.T @ H[:, rn])
         Yn[:, rn] = Nn @ yn
     
@@ -345,16 +349,16 @@ def rmf_matrix_gibbsN(M: np.ndarray, Xn: np.ndarray, rscol: Optional[int] = None
         New sample from MF distribution
     """
     if rscol is None:
-        rscol = max(2, min(round(np.log(M.shape[0])), M.shape[1]))
+        rscol = min(M.shape[1], max(2, round(np.log(M.shape[0]))))
     
     U, S, Vt = svd(M, full_matrices=False)
     H = U[:, :M.shape[1]] @ np.diag(S)
-    Yn = Xn @ Vt
+    Yn = Xn @ Vt.T
     m, R = H.shape
     
-    for _ in range(round(R / rscol)):
+    for _ in range(max(1, int(np.ceil(R / rscol)))):
         rn = np.random.choice(np.arange(R), rscol, replace=False)
-        Nn = NullC(np.delete(Yn, -rn, axis=1))
+        Nn = NullC(np.delete(Yn, rn, axis=1))
         yn = rmf_matrixN(Nn.T @ H[:, rn])
         Yn[:, rn] = Nn @ yn
     
@@ -375,7 +379,7 @@ def covar_sep(Z: np.ndarray, theta: Union[float, np.ndarray], g: float) -> np.nd
         g: Nugget parameter
         
     Returns:
-        Covariance matrix Σ = C + g*I
+        Covariance matrix Σ = C + (g + numerical_jitter)*I
     """
     n = Z.shape[0]
     D = Z.shape[1]
@@ -391,7 +395,7 @@ def covar_sep(Z: np.ndarray, theta: Union[float, np.ndarray], g: float) -> np.nd
             C_matrix[i, j] = np.exp(-sum_term)
     
     Sigma = C_matrix + g * np.eye(n)
-    return Sigma
+    return regularize_gp_covariance(Sigma)
 
 
 def log_likelihood_gp(g: float, Z: np.ndarray, Y: np.ndarray, 
@@ -757,6 +761,7 @@ def sample_g(Y: np.ndarray, input_matrix: np.ndarray, W: np.ndarray,
     
     # Ensure positivity
     if g_prop <= 0 or g_prop > 0.1:
+        record_acceptance(False)
         return g_curr
     
     # Compute acceptance ratio
@@ -781,8 +786,10 @@ def sample_g(Y: np.ndarray, input_matrix: np.ndarray, W: np.ndarray,
     
     # Accept/reject
     if lpost_prop > lpost_curr:
+        record_acceptance(True)
         return g_prop
     else:
+        record_acceptance(False)
         return g_curr
 
 
@@ -831,6 +838,7 @@ def sample_theta_D(Y: np.ndarray, input_matrix: np.ndarray, W: np.ndarray,
     
     # Ensure positivity
     if np.any(theta_D_prop <= 0) or np.any(theta_D_prop > 20):
+        record_acceptance(False)
         return theta_D_curr
     
     # Compute acceptance ratio
@@ -857,8 +865,10 @@ def sample_theta_D(Y: np.ndarray, input_matrix: np.ndarray, W: np.ndarray,
     
     # Accept/reject
     if lpost_prop > lpost_curr:
+        record_acceptance(True)
         return theta_D_prop
     else:
+        record_acceptance(False)
         return theta_D_curr
 
 
@@ -1025,15 +1035,15 @@ def sample_W_HMC_stiefel(Y: np.ndarray, X: np.ndarray, W: np.ndarray,
                         g_r: Optional[float] = None) -> np.ndarray:
     """
     Sample W from Stiefel manifold using Hamiltonian Monte Carlo with geodesic flows.
-    
+
     This implements HMC on the Stiefel manifold St(p, D) = {W ∈ R^{p×D} : W^T W = I_D}.
-    
+
     Args:
         Y: Response vector (n,)
         X: Design matrix (n, p)
         W: Current projection matrix (p, D)
         F_Wprior: Prior parameter F = M @ Λ
-        M: Number of HMC samples to draw
+        M: Number of HMC transitions, including rejected proposals
         eps: Step size
         T_step: Number of leapfrog steps
         use_tf: Use TensorFlow for gradients
@@ -1047,25 +1057,27 @@ def sample_W_HMC_stiefel(Y: np.ndarray, X: np.ndarray, W: np.ndarray,
             layer 1 requires: tau2_y, theta_D_y, g_y
             layer 2 additionally requires: tau2_q, theta_D_q, g_q
             layer 3 additionally requires: tau2_r, theta_D_r, g_r
-        
+
     Returns:
-        Sampled W matrix (or list if M > 1)
+        W after one transition, or a list of M states including rejections
     """
     p, D = W.shape
+    if not isinstance(M, (int, np.integer)) or M < 1:
+        raise ValueError("M must be a positive integer.")
+    if not isinstance(T_step, (int, np.integer)) or T_step < 1:
+        raise ValueError("T_step must be a positive integer.")
+    if not np.isfinite(eps) or eps <= 0:
+        raise ValueError("eps must be finite and positive.")
     hmc_samples = []
-    nn = 0
-    
+
     if D > 1:
         # Multi-dimensional case
-        max_hmc_iterations = 1000  # Prevent infinite loop
-        iteration_count = 0
-        
-        while nn < M and iteration_count < max_hmc_iterations:
-            iteration_count += 1
+        for _ in range(M):
+
             # Sample momentum
             u = np.random.normal(size=(p, D))
             u_proj = (np.eye(p) - W @ W.T) @ u
-            
+
             # Compute current log-posterior and gradient
             logPosteriorW, grad_logPosteriorW = loglik_and_gradW_numpy(
                 Y, X, W, F_Wprior, use_tf, kernel_type,
@@ -1074,11 +1086,11 @@ def sample_W_HMC_stiefel(Y: np.ndarray, X: np.ndarray, W: np.ndarray,
                 theta_D_y=theta_D_y, theta_D_q=theta_D_q, theta_D_r=theta_D_r,
                 g_y=g_y, g_q=g_q, g_r=g_r
             )
-            
+
             H_old = logPosteriorW - np.linalg.norm(u_proj.flatten())**2 / 2.0
-            
+
             W_star = W.copy()
-            
+
             # Leapfrog integration
             for i in range(T_step):
                 # Half step for momentum
@@ -1091,22 +1103,22 @@ def sample_W_HMC_stiefel(Y: np.ndarray, X: np.ndarray, W: np.ndarray,
                 )
                 u_new = u_proj + eps * grad_logPosteriorW / 2
                 u_new_proj = (np.eye(p) - W_star @ W_star.T) @ u_new
-                
+
                 # Geodesic flow on Stiefel manifold
                 U, S, Vt = svd(u_new_proj, full_matrices=False)
                 alpha_vals = S
-                
+
                 V_0 = np.hstack([W_star, U])
                 rot_block = np.zeros((2 * D, D))
                 for d in range(D):
                     c, s = np.cos(alpha_vals[d] * eps), np.sin(alpha_vals[d] * eps)
                     rot_block[d, d] = c
                     rot_block[D + d, d] = s
-                
+
                 V_eps = V_0 @ rot_block
                 W_star = V_eps[:, :D].copy()
                 u_new = V_eps[:, D:].copy()
-                
+
                 # Half step for momentum
                 logPosteriorW, grad_logPosteriorW = loglik_and_gradW_numpy(
                     Y, X, W_star, F_Wprior, use_tf, kernel_type,
@@ -1118,42 +1130,31 @@ def sample_W_HMC_stiefel(Y: np.ndarray, X: np.ndarray, W: np.ndarray,
                 u_new = u_new + eps * grad_logPosteriorW / 2
                 u_new_proj = (np.eye(p) - W_star @ W_star.T) @ u_new
                 u_proj = u_new_proj.copy()
-            
+
             # Compute new Hamiltonian
             H_new = logPosteriorW - np.linalg.norm(u_new_proj.flatten())**2 / 2.0
-            
-            # Accept/reject with numerical stability
+
+            # H stores log posterior minus kinetic energy; larger is favorable.
             delta_H = H_new - H_old
-            if delta_H > 10:  # Prevent overflow
-                accept_prob = 0.0
-            elif delta_H < -10:  # Always accept
-                accept_prob = 1.0
-            else:
-                accept_prob = np.exp(delta_H)
-            
-            if np.random.uniform() < accept_prob:
-                W = W_star.copy()
-                hmc_samples.append(W)
-                nn += 1
-        
-        # If we didn't get enough samples, use the last W
-        if nn < M:
-            warnings.warn(f"HMC: Only generated {nn}/{M} samples after {max_hmc_iterations} iterations. Using last W.")
-            while len(hmc_samples) < M:
-                hmc_samples.append(W.copy())
-    
+            accepted = False
+            if np.isfinite(delta_H):
+                with np.errstate(divide="ignore"):
+                    log_uniform = np.log(np.random.uniform())
+                if log_uniform < min(0.0, delta_H):
+                    W = W_star.copy()
+                    accepted = True
+            # A rejection is a complete transition that repeats the current W.
+            record_acceptance(accepted, algorithm='hmc')
+            hmc_samples.append(W.copy())
+
     elif D == 1:
         # 1D case (vector on sphere)
-        max_hmc_iterations = 1000  # Prevent infinite loop
-        iteration_count = 0
-        
-        while nn < M and iteration_count < max_hmc_iterations:
-            iteration_count += 1
-            
+        for _ in range(M):
+
             # Sample momentum
             u = np.random.normal(size=(p, 1))
             u_proj = (np.eye(p) - W @ W.T) @ u
-            
+
             # Compute current log-posterior and gradient
             logPosteriorW, grad_logPosteriorW = loglik_and_gradW_numpy(
                 Y, X, W, F_Wprior, use_tf, kernel_type,
@@ -1162,11 +1163,11 @@ def sample_W_HMC_stiefel(Y: np.ndarray, X: np.ndarray, W: np.ndarray,
                 theta_D_y=theta_D_y, theta_D_q=theta_D_q, theta_D_r=theta_D_r,
                 g_y=g_y, g_q=g_q, g_r=g_r
             )
-            
+
             H_old = logPosteriorW - np.linalg.norm(u_proj.flatten())**2 / 2.0
-            
+
             W_star = W.copy()
-            
+
             # Leapfrog integration
             for i in range(T_step):
                 # Half step for momentum
@@ -1179,7 +1180,7 @@ def sample_W_HMC_stiefel(Y: np.ndarray, X: np.ndarray, W: np.ndarray,
                 )
                 u_new = u_proj + eps * grad_logPosteriorW / 2
                 u_new_proj = (np.eye(p) - W_star @ W_star.T) @ u_new
-                
+
                 # Geodesic flow (rotation)
                 alpha = np.linalg.norm(u_new_proj)
                 if alpha < 1e-10:  # Avoid division by zero
@@ -1188,11 +1189,11 @@ def sample_W_HMC_stiefel(Y: np.ndarray, X: np.ndarray, W: np.ndarray,
                 a = np.array([1.0, alpha])
                 rot = np.array([[np.cos(alpha * eps), -np.sin(alpha * eps)],
                               [np.sin(alpha * eps), np.cos(alpha * eps)]])
-                
+
                 V_eps = V_0 @ np.diag(1.0 / a) @ rot @ np.diag(a)
                 W_star = V_eps[:, 0].reshape(p, 1).copy()
                 u_new = V_eps[:, 1].reshape(p, 1).copy()
-                
+
                 # Half step for momentum
                 logPosteriorW, grad_logPosteriorW = loglik_and_gradW_numpy(
                     Y, X, W_star, F_Wprior, use_tf, kernel_type,
@@ -1204,30 +1205,23 @@ def sample_W_HMC_stiefel(Y: np.ndarray, X: np.ndarray, W: np.ndarray,
                 u_new = u_new + eps * grad_logPosteriorW / 2
                 u_new_proj = (np.eye(p) - W_star @ W_star.T) @ u_new
                 u_proj = u_new_proj.copy()
-            
+
             # Compute new Hamiltonian
             H_new = logPosteriorW - np.linalg.norm(u_new_proj.flatten())**2 / 2.0
-            
-            # Accept/reject with numerical stability
+
+            # H stores log posterior minus kinetic energy; larger is favorable.
             delta_H = H_new - H_old
-            if delta_H > 10:  # Prevent overflow
-                accept_prob = 0.0
-            elif delta_H < -10:  # Always accept
-                accept_prob = 1.0
-            else:
-                accept_prob = np.exp(delta_H)
-            
-            if np.random.uniform() < accept_prob:
-                W = W_star.copy()
-                hmc_samples.append(W)
-                nn += 1
-        
-        # If we didn't get enough samples, use the last W
-        if nn < M:
-            warnings.warn(f"HMC: Only generated {nn}/{M} samples after {max_hmc_iterations} iterations. Using last W.")
-            while len(hmc_samples) < M:
-                hmc_samples.append(W.copy())
-    
+            accepted = False
+            if np.isfinite(delta_H):
+                with np.errstate(divide="ignore"):
+                    log_uniform = np.log(np.random.uniform())
+                if log_uniform < min(0.0, delta_H):
+                    W = W_star.copy()
+                    accepted = True
+            # A rejection is a complete transition that repeats the current W.
+            record_acceptance(accepted, algorithm='hmc')
+            hmc_samples.append(W.copy())
+
     return hmc_samples[0] if M == 1 else hmc_samples
 
 
@@ -1266,7 +1260,7 @@ def sample_M(W: np.ndarray, Lambda: np.ndarray, V: np.ndarray, p: int,
     Sample M from matrix von Mises-Fisher distribution using Gibbs sampling.
     
     Full conditional:
-        M | W, Λ, V ~ MF(W @ Λ + prior_M)
+        M | W, Λ, V ~ MF((W @ V) @ Λ + prior_M)
     
     Args:
         W: Projection matrix (p, D)
@@ -1295,7 +1289,7 @@ def sample_M(W: np.ndarray, Lambda: np.ndarray, V: np.ndarray, p: int,
         else:
             # Lambda is a vector or matrix
             Lambda_diag = np.diag(Lambda) if Lambda.ndim > 1 else Lambda
-            M_param = W @ Lambda_diag + prior_M
+            M_param = (W @ V) @ Lambda_diag + prior_M
             return _sample_matrix_vmf_gibbs(
                 M_param,
                 M_prev,
@@ -1308,7 +1302,7 @@ def sample_M(W: np.ndarray, Lambda: np.ndarray, V: np.ndarray, p: int,
         lambda_val = Lambda
     
     # For D=1 with scalar Lambda: M_param = W * lambda_val + prior_M
-    M_param = W * lambda_val + prior_M
+    M_param = (W @ V) * lambda_val + prior_M
     
     # Use Gibbs sampling with previous sample
     # For D=1, reshape M_prev to column vector as per user's code.
@@ -1388,113 +1382,10 @@ def sample_V(W: np.ndarray, Lambda: np.ndarray, M: np.ndarray, D: int,
     )
 
 
-def laplace_approximate_0F1(p: int, lambdas: np.ndarray) -> float:
-    """
-    Laplace approximation for hypergeometric function ₀F₁.
-    
-    Args:
-        p: Parameter
-        lambdas: Array of concentration parameters
-        
-    Returns:
-        Approximation of ₀F₁(p/2; Λ)
-    """
-    lambdas_flat = lambdas.flatten()
-    d = len(lambdas_flat)
-    
-    # Calculate y_hat
-    y_hat = (2 * lambdas_flat / p) / (1 + np.sqrt(4 * lambdas_flat**2 / p**2 + 1))
-    
-    # Calculate R_0,1
-    R_01 = 1.0
-    for i in range(d):
-        for j in range(i, d):
-            R_01 *= (1 - y_hat[i]**2 * y_hat[j]**2)
-    
-    # Calculate product term
-    product_term = 1.0
-    for i in range(d):
-        product_term *= (1 - y_hat[i]**2)**(p / 2) * np.exp(lambdas_flat[i] * y_hat[i])
-    
-    oF1 = (1 / np.sqrt(R_01)) * product_term
-    return oF1
 
 
-def likelihood_lambda(V: np.ndarray, M: np.ndarray, Lambda: np.ndarray, 
-                     W: np.ndarray, p: int) -> float:
-    """
-    Compute likelihood for Lambda parameter.
-    
-    Args:
-        V, M: Prior matrices
-        Lambda: Concentration parameters
-        W: Projection matrix
-        p: Dimension
-        
-    Returns:
-        Likelihood value
-    """
-    Lambda_diag = np.diag(Lambda.flatten())
-    exponential_term = np.sum(np.diag(V.T @ Lambda_diag @ M.T @ W))
-    likelihood_value = np.exp(exponential_term) / laplace_approximate_0F1(p, Lambda)
-    return likelihood_value
 
 
-def sample_Lambda_slice(Lambda_cur: np.ndarray, prior_value: np.ndarray,
-                        M: np.ndarray, V: np.ndarray, W: np.ndarray,
-                        p: int, max_iter: int = 1000, epsilon: float = 2.0) -> np.ndarray:
-    """
-    Sample Lambda using elliptical slice sampling.
-    
-    Args:
-        Lambda_cur: Current Lambda value
-        prior_value: Prior value (nu)
-        M, V, W: Model matrices
-        p: Dimension
-        max_iter: Maximum iterations
-        epsilon: Minimum threshold for Lambda
-        
-    Returns:
-        Sampled Lambda
-    """
-    cur_log_like = likelihood_lambda(V, M, Lambda_cur, W, p)
-    nu = prior_value
-    hh = cur_log_like
-    
-    # Set up angle bracket
-    phi = np.random.uniform(0, 2 * np.pi)
-    phi_min = phi - 2 * np.pi
-    phi_max = phi
-    
-    # Slice sampling loop
-    iterations = 0
-    while iterations < max_iter:
-        iterations += 1
-        
-        # Propose Lambda
-        Lambda_prop = np.cos(phi) * Lambda_cur + np.sin(phi) * nu
-        
-        # Check positivity
-        if np.all(Lambda_prop > epsilon):
-            prop_log_like = likelihood_lambda(V, M, Lambda_prop, W, p)
-            
-            if prop_log_like > hh:
-                    # New point is on the slice, exit loop
-                Lambda_cur = Lambda_prop
-                break
-        
-        # Shrink slice
-        if phi > 0:
-            phi_max = phi
-        elif phi < 0:
-            phi_min = phi
-        else:
-            phi = np.random.uniform(-epsilon, epsilon)
-        
-        phi = np.random.uniform(phi_min, phi_max)
-    
-    # Return current if max iterations reached
-    return Lambda_cur
 
 
 def covar_sepp(Z, d, g):
@@ -1515,7 +1406,7 @@ def covar_sepp(Z, d, g):
         for j in range(n):
             sum_term = np.sum((Z[i, :] - Z[j, :])**2)
             C_matrix[i, j] = np.exp(-sum_term / (2 * d**2))
-    return C_matrix + g * np.eye(n)
+    return regularize_gp_covariance(C_matrix + g * np.eye(n))
 
 
 def log_likelihoodd(g, Z, Y, theta_D, tau2):
@@ -1542,146 +1433,22 @@ def log_likelihoodd(g, Z, Y, theta_D, tau2):
 
 def sample_R_3layer_ESS(Y, R_current, Q, g_q, theta_q, theta_r, g_r,
                         tau2_q=1.0, tau2_r=1.0,
-                        kernel_type: str = 'isotropic_squared_exponential'):
-    """
-    Sample latent R for 3-layer model using ESS (D=1).
-    
-    For 3-layer: R is the innermost latent layer
-        Q | R, θ_q, g_q, τ²_q ~ GP(0, τ²_q(C_q + g_q*I))
-        R | Z, θ_r, g_r, τ²_r ~ GP(0, τ²_r(C_r + g_r*I))
-    
-    Args:
-        Y: Q values (used for likelihood)
-        R_current: Current R values (n, 1)
-        Q: Projected inputs Z = XW (n, 1), used for R prior
-        g_q: Nugget for Q layer
-        theta_q: Lengthscale for Q layer
-        theta_r: Lengthscale for R layer
-        g_r: Nugget for R layer
-        tau2_q: Variance for Q|R likelihood kernel
-        tau2_r: Variance for R|Z prior kernel
-        kernel_type: Kernel type for covariance functions
-        
-    Returns:
-        Updated R (n, 1)
-    """
-    N, D = R_current.shape
-    D_kernel = 1  # D=1 for this function
-    
-    # Create kernel instances
-    kernel_q = get_kernel_instance(kernel_type, theta_q, g_q, tau2_q, D_kernel)
-    kernel_r = get_kernel_instance(kernel_type, theta_r, g_r, tau2_r, D_kernel)
-    
-    # Compute log-likelihood using kernel
-    ll_prev = kernel_q.log_likelihood(Y.flatten(), R_current)
-    
-    # Sample prior: R ~ N(0, τ²_r(C_r + g_r I)) using kernel, with input Z (=Q arg here)
-    cov = kernel_r.compute_covariance(Q, Q)
-    R_prior = np.random.multivariate_normal(mean=np.zeros(N), cov=cov).reshape(-1, 1)
-    
-    # ESS
-    a = np.random.uniform(0, 2 * np.pi)
-    amin, amax = a - 2 * np.pi, a
-    ru = np.random.uniform()
-    ll_threshold = ll_prev + np.log(ru)
-    
-    accept = False
-    count = 0
-    R_prev = R_current.copy()
-    
-    while not accept:
-        count += 1
-        R_current = R_prev * np.cos(a) + R_prior * np.sin(a)
-        
-        new_logl = kernel_q.log_likelihood(Y.flatten(), R_current)
-        
-        if new_logl > ll_threshold:
-            ll_prev = new_logl
-            accept = True
-        else:
-            if a < 0:
-                amin = a
-            else:
-                amax = a
-            a = np.random.uniform(amin, amax)
-            
-            if count > 1000:
-                print(f"Warning: ESS for R reached max iterations (1000)")
-                break
-    
-    return R_current
+                        kernel_type='isotropic_squared_exponential', ll_prev=None, prior_mean=None):
+    """Three-layer R matrix ESS: likelihood Q|R and full prior R|XW."""
+    return sample_three_layer_r(
+        Y,w_t=R_current,z_t=Q,g=g_q,theta_y=theta_q,theta_w=theta_r,
+        ll_prev=ll_prev,prior_mean=prior_mean,tau2=tau2_q,
+        g_r=g_r,tau2_r=tau2_r,kernel_type=kernel_type,kernel_factory=get_kernel_instance)
 
 
 def sample_Q_3layer_ESS(Q_current, R, Y, g_y, theta_y, g_q, theta_q,
                         tau2_y=1.0, tau2_q=1.0,
-                        kernel_type: str = 'isotropic_squared_exponential'):
-    """
-    Sample latent Q for 3-layer model using ESS (D=1).
-    
-    For 3-layer:
-        Y | Q, θ_y, g_y, τ²_y ~ GP(0, τ²_y(C_y + g_y*I))
-        Q | R, θ_q, g_q, τ²_q ~ GP(0, τ²_q(C_q + g_q*I))
-    
-    Args:
-        Q_current: Current Q values (n, 1)
-        R: R values (n, 1)
-        Y: Response (n,)
-        g_y: Nugget for Y layer
-        theta_y: Lengthscale for Y layer
-        g_q: Nugget for Q layer
-        theta_q: Lengthscale for Q layer
-        tau2_y: Variance for Y|Q likelihood kernel
-        tau2_q: Variance for Q|R prior kernel
-        kernel_type: Kernel type for covariance functions
-        
-    Returns:
-        Updated Q (n, 1)
-    """
-    N, D = Q_current.shape
-    D_kernel = 1  # D=1 for this function
-    
-    # Create kernel instances
-    kernel_y = get_kernel_instance(kernel_type, theta_y, g_y, tau2_y, D_kernel)
-    kernel_q = get_kernel_instance(kernel_type, theta_q, g_q, tau2_q, D_kernel)
-    
-    # Compute log-likelihood using kernel
-    ll_prev = kernel_y.log_likelihood(Y, Q_current)
-    
-    # Sample prior: Q ~ N(0, τ²_q(C_q + g_q I)) using kernel
-    cov = kernel_q.compute_covariance(R, R)
-    Q_prior = np.random.multivariate_normal(mean=np.zeros(N), cov=cov).reshape(-1, 1)
-    
-    # ESS
-    a = np.random.uniform(0, 2 * np.pi)
-    amin, amax = a - 2 * np.pi, a
-    ru = np.random.uniform()
-    ll_threshold = ll_prev + np.log(ru)
-    
-    accept = False
-    count = 0
-    Q_prev = Q_current.copy()
-    
-    while not accept:
-        count += 1
-        Q_current = Q_prev * np.cos(a) + Q_prior * np.sin(a)
-        
-        new_logl = kernel_y.log_likelihood(Y, Q_current)
-        
-        if new_logl >= ll_threshold:
-            ll_prev = new_logl
-            accept = True
-        else:
-            if a < 0:
-                amin = a
-            else:
-                amax = a
-            a = np.random.uniform(amin, amax)
-            
-            if count > 1000:
-                print(f"Warning: ESS for Q reached max iterations (1000)")
-                break
-    
-    return Q_current
+                        kernel_type='isotropic_squared_exponential', ll_prev=None, prior_mean=None):
+    """Three-layer Q matrix ESS: likelihood Y|Q and full prior Q|updated R."""
+    return sample_three_layer_q(
+        Yout=Y,w_t=Q_current,z_t=R,g=g_y,theta_y=theta_y,theta_w=theta_q,
+        ll_prev=ll_prev,prior_mean=prior_mean,tau2=tau2_y,
+        g_q=g_q,tau2_q=tau2_q,kernel_type=kernel_type,kernel_factory=get_kernel_instance)
 
 
 
@@ -1698,84 +1465,32 @@ def covar_isotropic_full(Z, theta_scalar, g):
         for j in range(n):
             sum_term = np.sum((Z[i, :] - Z[j, :])**2)
             C_matrix[i, j] = np.exp(-sum_term / (2 * theta_scalar**2))
-    return C_matrix + g * np.eye(n)
+    return regularize_gp_covariance(C_matrix + g * np.eye(n))
+
+
+def sample_q(Y, w_t, z_t, g, theta_y, theta_w,
+             ll_prev=None, prior_mean=None, tau2=None, *,
+             g_q=0., tau2_q=1., kernel_type='isotropic_squared_exponential'):
+    """Two-layer Q ESS in matrix form; g/tau2 describe the Y likelihood.
+
+    g_q/tau2_q describe the Q prior. theta_w is the latent lengthscale.
+    The prior mean is zero by default; cached ll_prev is optional.
+    """
+    return sample_two_layer_q(
+        Y,w_t,z_t,g_y=g,theta_y=theta_y,theta_q=theta_w,
+        tau2_y=1. if tau2 is None else tau2,g_q=g_q,tau2_q=tau2_q,
+        kernel_type=kernel_type,kernel_factory=get_kernel_instance,
+        ll_prev=ll_prev,prior_mean=prior_mean)
 
 
 def sample_Q_2layer_ESS(Y, Q_current, Z, g_y, theta_y, theta_q, g_q, tau2_y,
-                       tau2_q=1.0,
-                       kernel_type: str = 'isotropic_squared_exponential'):
-    """
-    Sample latent Q for 2-layer model using Elliptical Slice Sampling (D=1).
-    
-    For 2-layer Deep GP:
-        Y | Q, θ_y, g_y, τ²_y ~ GP(0, τ²_y(C_y + g_y*I))
-        Q | Z, θ_q, g_q, τ²_q ~ GP(0, τ²_q(C_q + g_q*I))
-    
-    Args:
-        Y: Response vector (n,)
-        Q_current: Current Q values (n, 1)
-        Z: Projected inputs Z = XW (n, 1)
-        g_y: Nugget for Y layer
-        theta_y: Lengthscale for Y layer
-        theta_q: Lengthscale for Q layer (prior)
-        g_q: Nugget for Q layer (prior)
-        tau2_y: Observation noise for Y layer
-        tau2_q: Latent variance for Q layer prior
-        kernel_type: Kernel type for covariance functions
-        
-    Returns:
-        Updated Q (n, 1)
-    """
-    N = len(Y)
-    D = 1  # D=1 for this function
-    
-    # Compute current log-likelihood using kernel
-    def log_likelihood_Q(Q):
-        # Use kernel instance for Y layer likelihood
-        kernel_y = get_kernel_instance(kernel_type, theta_y, g_y, tau2_y, D)
-        Z_Q = Q.reshape(-1, 1)  # Q as input for Y layer
-        return kernel_y.log_likelihood(Y, Z_Q)
-    
-    ll_prev = log_likelihood_Q(Q_current)
-    
-    # Sample from prior: Q ~ N(0, tau2_q * (C_q + g_q I))
-    # Use kernel for Q layer prior (with theta_q, g_q)
-    kernel_q = get_kernel_instance(kernel_type, theta_q, g_q, tau2_q, D)
-    cov = kernel_q.compute_covariance(Z, Z)
-    Q_prior = np.random.multivariate_normal(mean=np.zeros(N), cov=cov).reshape(-1, 1)
-    
-    # Elliptical Slice Sampling
-    a = np.random.uniform(0, 2 * np.pi)
-    amin, amax = a - 2 * np.pi, a
-    ru = np.random.uniform()
-    ll_threshold = ll_prev + np.log(ru)
-    
-    accept = False
-    count = 0
-    Q_prev = Q_current.copy()
-    
-    while not accept:
-        count += 1
-        Q_new = Q_prev * np.cos(a) + Q_prior * np.sin(a)
-        
-        new_logl = log_likelihood_Q(Q_new)
-        
-        if new_logl > ll_threshold:
-            ll_prev = new_logl
-            accept = True
-            Q_current = Q_new
-        else:
-            if a < 0:
-                amin = a
-            else:
-                amax = a
-            a = np.random.uniform(amin, amax)
-            
-            if count > 100:
-                print(f"Warning: ESS reached max iterations (100), accepting current sample")
-                break
-    
-    return Q_current
+                       tau2_q=1.0, kernel_type='isotropic_squared_exponential',
+                       ll_prev=None, prior_mean=None):
+    """Compatibility entry point used by all existing two-layer Gibbs runners."""
+    return sample_q(
+        Y,w_t=Q_current,z_t=Z,g=g_y,theta_y=theta_y,theta_w=theta_q,
+        ll_prev=ll_prev,prior_mean=prior_mean,tau2=tau2_y,
+        g_q=g_q,tau2_q=tau2_q,kernel_type=kernel_type)
 
 
 if __name__ == "__main__":

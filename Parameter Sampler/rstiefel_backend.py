@@ -1,9 +1,9 @@
 """
-Optional R rstiefel backend for matrix von Mises-Fisher Gibbs updates.
+R rstiefel backend for direct initialization draws and matrix-vMF Gibbs updates.
 
-The default sampler path is pure Python. This module is imported only when the
-user requests mv_sampler="rstiefel", so rpy2, R, and the R package rstiefel are
-optional runtime dependencies.
+Gibbs updates can use the pure-Python backend. The centralized full-model
+initialization in bdr_settings explicitly uses rstiefel::rmf.matrix and needs
+R, rpy2 and rstiefel even when Python is selected for subsequent M/V updates.
 """
 
 from __future__ import annotations
@@ -25,6 +25,45 @@ def _to_r_matrix(array: np.ndarray):
         nrow=array.shape[0],
         ncol=array.shape[1],
     )
+
+
+def rmf_matrix_rstiefel(M: np.ndarray, *, seed: Optional[int] = None) -> np.ndarray:
+    """Direct rstiefel::rmf.matrix draw, including one-column inputs.
+
+    An explicit seed makes initialization reproducible without changing the
+    R random-number stream subsequently used by the MCMC updates.
+    """
+    M = np.asarray(M,dtype=float)
+    if M.ndim != 2 or not all(M.shape) or M.shape[0]<M.shape[1] or not np.isfinite(M).all():
+        raise ValueError('rstiefel M must be a finite, nonempty matrix with rows >= columns.')
+    try:
+        import rpy2.robjects as ro
+        from rpy2.robjects.packages import importr
+        package = importr('rstiefel')
+    except Exception as exc:
+        raise RuntimeError('rstiefel initialization requires R, rpy2 and the R package rstiefel.') from exc
+    direct = package.__dict__.get('rmf.matrix',package.__dict__.get('rmf_matrix'))
+    if direct is None:
+        raise RuntimeError('Could not find rstiefel::rmf.matrix.')
+    saved = None
+    existed = False
+    if seed is not None:
+        existed = bool(ro.r('exists(".Random.seed", envir=.GlobalEnv, inherits=FALSE)')[0])
+        if existed:
+            saved = ro.IntVector(ro.globalenv['.Random.seed'])
+    try:
+        if seed is not None:
+            ro.r['set.seed'](int(seed)%2147483647)
+        result = np.array(direct(_to_r_matrix(M)),dtype=float,copy=True).reshape(M.shape,order='F')
+    finally:
+        if seed is not None:
+            if existed:
+                ro.globalenv['.Random.seed'] = saved
+            else:
+                ro.r('rm(".Random.seed", envir=.GlobalEnv)')
+    if not np.isfinite(result).all() or not np.allclose(result.T@result,np.eye(M.shape[1]),atol=1e-7):
+        raise RuntimeError('rstiefel::rmf.matrix returned an invalid orthonormal draw.')
+    return result
 
 
 def rmf_matrix_gibbs_rstiefel(
@@ -85,7 +124,8 @@ def rmf_matrix_gibbs_rstiefel(
     else:
         result = rmf_gibbs(M_r, X_r, rscol=int(rscol))
 
-    sample = np.asarray(result, dtype=float)
+    # Copy R-managed memory so later R calls cannot alter returned samples.
+    sample = np.array(result, dtype=float, copy=True)
     if sample.shape != X.shape:
         sample = sample.reshape(X.shape, order="F")
     return sample

@@ -24,6 +24,12 @@ base_dir = Path(__file__).parent.parent
 sys.path.insert(0, str(base_dir / "Parameter Sampler"))
 sys.path.insert(0, str(base_dir / "Covariance Functions"))
 
+if str(base_dir) not in sys.path:
+    sys.path.insert(0, str(base_dir))
+from sampling_timing import SamplerTiming
+from kernel_parameters import lengthscale_count, lengthscale_initial_value
+from bdr_settings import latent_initial_value
+
 # Import parameter sampling functions
 try:
     from parameter_sampler_D1 import (
@@ -45,7 +51,7 @@ except ImportError:
 
 # Import kernel functions
 try:
-    from covariance_kernel_functions_and_gradients_W import get_kernel_instance
+    from parameter_sampler_Dgeneral import get_kernel_instance
 except ImportError:
     print("Warning: Could not import kernel functions")
 
@@ -110,7 +116,9 @@ class GibbsSampler3Layer_W_Known:
                  g_r_init: Union[float, np.ndarray] = 0.00009,
                  theta_y_init: Union[float, np.ndarray] = 1.0,
                  theta_q_init: Union[float, np.ndarray] = 1.0,
-                 theta_r_init: Union[float, np.ndarray] = 1.0):
+                 theta_r_init: Union[float, np.ndarray] = 1.0,
+                 Q_init: Optional[np.ndarray] = None,
+                 R_init: Optional[np.ndarray] = None):
         """
         Initialize 3-layer Gibbs sampler with known W.
         
@@ -119,7 +127,7 @@ class GibbsSampler3Layer_W_Known:
             X: Design matrix (n, p)
             W_fixed: Fixed projection matrix (p, D) - must be provided
             n_iterations: Total MCMC iterations
-            burn_in: Burn-in period
+            burn_in: Number of thinned samples to discard
             thin: Thinning interval
             use_mle_tau2: Use MLE for τ²_y instead of MCMC (default: False)
             use_mle_g_y: Use MLE for g_y instead of MCMC (default: False)
@@ -178,12 +186,14 @@ class GibbsSampler3Layer_W_Known:
         self.g_y_init = float(g_y_init)
         self.g_q_fixed = _initial_value(g_q_init, self.D)
         self.g_r_fixed = _initial_value(g_r_init, self.D)
-        self.theta_y_init = _initial_value(theta_y_init, self.D)
+        self.theta_y_init = lengthscale_initial_value(theta_y_init,self.D,self.kernel_type,name='theta_y_init')
         self.theta_q_init = _initial_value(theta_q_init, self.D)
         self.theta_r_init = _initial_value(theta_r_init, self.D)
+        self.Q_init = Q_init
+        self.R_init = R_init
         
         # Storage
-        self.n_saved = (n_iterations - burn_in) // thin
+        self.n_saved = (n_iterations // thin) - burn_in
         self._initialize_storage()
         self._initialize_parameters()
     
@@ -202,7 +212,7 @@ class GibbsSampler3Layer_W_Known:
             self.Q_samples = np.zeros((self.n_saved, self.n))
             self.R_samples = np.zeros((self.n_saved, self.n))
         else:
-            self.theta_y_samples = np.zeros((self.n_saved, self.D))
+            self.theta_y_samples = np.zeros((self.n_saved, lengthscale_count(self.kernel_type,self.D)))
             self.theta_q_samples = np.zeros((self.n_saved, self.D))
             self.theta_r_samples = np.zeros((self.n_saved, self.D))
             self.g_q_samples = np.zeros((self.n_saved, self.D))
@@ -214,14 +224,12 @@ class GibbsSampler3Layer_W_Known:
     
     def _initialize_parameters(self):
         """Initialize parameter starting values."""
-        # Initialize R and Q as projection of X
-        if self.D == 1:
-            self.R = (self.X @ self.W_fixed).flatten()
-            self.Q = self.R.copy()
-        else:
-            self.R = self.X @ self.W_fixed  # (n, D)
-            self.Q = self.R.copy()
-        
+        # Independent standard-Normal starts, or explicit profile overrides.
+        R_start = latent_initial_value(self.R_init, n_train=self.n, D=self.D, name="R_init")
+        self.R = R_start[:,0] if self.D == 1 else R_start
+        Q_start = latent_initial_value(self.Q_init, n_train=self.n, D=self.D, name="Q_init")
+        self.Q = Q_start[:,0] if self.D == 1 else Q_start
+
         # Y layer hyperparameters
         self.tau2 = self.tau2_y_init
         self.g_y = self.g_y_init
@@ -302,6 +310,7 @@ class GibbsSampler3Layer_W_Known:
     
     def run(self, verbose: bool = True) -> Dict:
         """Run the Gibbs sampler."""
+        self.timing = SamplerTiming(self.n_iterations, self.n_saved)
         save_idx = 0
         start_time = time.time()
         
@@ -321,6 +330,7 @@ class GibbsSampler3Layer_W_Known:
         W_identity = np.eye(self.D)
         
         for iter in range(self.n_iterations):
+            self.timing.start_iteration()
             # Sample hyperparameters for R layer (always MCMC, dimension-wise for separable)
             # The variant keeps latent nugget and variance fixed at configured values.
             # Only theta_r is sampled per dimension
@@ -339,26 +349,26 @@ class GibbsSampler3Layer_W_Known:
                     Z_m = self.Z.reshape(-1, 1) if self.Z.ndim == 1 else self.Z
                     W_identity_m = np.array([[1.0]])
                     
-                    theta_m_new = sample_theta_D(
+                    theta_m_new = self.timing.call("theta_r", sample_theta_D, 
                         R_m, Z_m, W_identity_m, np.array([self.theta_r]),
                         self.tau2_r, self.g_r, self.gamma1, self.gamma2_r,
                         self.l, self.u, kernel_type=self.kernel_type
-                    )
+                    , _acceptance_component=m)
                     self.theta_r = theta_m_new[0] if hasattr(theta_m_new, '__len__') else theta_m_new
                 else:
                     R_m = self.R[:, m]  # (n,)
                     Z_m = self.Z[:, m].reshape(-1, 1)  # (n, 1)
                     W_identity_m = np.array([[1.0]])  # (1, 1)
                     
-                    theta_m_new = sample_theta_D_Dgen(
+                    theta_m_new = self.timing.call("theta_r", sample_theta_D_Dgen, 
                         R_m, Z_m, W_identity_m, np.array([self.theta_r[m]]),
                         self.tau2_r[m], self.g_r[m], self.gamma1, self.gamma2_r,
                         self.l, self.u, kernel_type=self.kernel_type
-                    )
+                    , _acceptance_component=m)
                     self.theta_r[m] = theta_m_new[0]
             
             # Sample R using ESS
-            self._sample_R()
+            self.timing.call("R", self._sample_R)
             
             # Sample hyperparameters for Q layer (always MCMC, dimension-wise for separable)
             # The variant keeps latent nugget and variance fixed at configured values.
@@ -378,131 +388,119 @@ class GibbsSampler3Layer_W_Known:
                     R_m = self.R.reshape(-1, 1) if self.R.ndim == 1 else self.R
                     W_identity_m = np.array([[1.0]])
                     
-                    theta_m_new = sample_theta_D(
+                    theta_m_new = self.timing.call("theta_q", sample_theta_D, 
                         Q_m, R_m, W_identity_m, np.array([self.theta_q]),
                         self.tau2_q, self.g_q, self.gamma1, self.gamma2_q,
                         self.l, self.u, kernel_type=self.kernel_type
-                    )
+                    , _acceptance_component=m)
                     self.theta_q = theta_m_new[0] if hasattr(theta_m_new, '__len__') else theta_m_new
                 else:
                     Q_m = self.Q[:, m]  # (n,)
                     R_m = self.R[:, m].reshape(-1, 1)  # (n, 1)
                     W_identity_m = np.array([[1.0]])  # (1, 1)
                     
-                    theta_m_new = sample_theta_D_Dgen(
+                    theta_m_new = self.timing.call("theta_q", sample_theta_D_Dgen, 
                         Q_m, R_m, W_identity_m, np.array([self.theta_q[m]]),
                         self.tau2_q[m], self.g_q[m], self.gamma1, self.gamma2_q,
                         self.l, self.u, kernel_type=self.kernel_type
-                    )
+                    , _acceptance_component=m)
                     self.theta_q[m] = theta_m_new[0]
             
             # Sample Q using ESS
-            self._sample_Q()
+            self.timing.call("Q", self._sample_Q)
             
             # Sample/estimate hyperparameters for Y layer (with individual MLE options)
             # tau2_y
             if self.use_mle_tau2:
                 if self.D == 1:
-                    self.tau2 = estimate_tau2_MLE(
+                    self.tau2 = self.timing.call("tau2_y", estimate_tau2_MLE, 
                         self.Y, self.Q.reshape(-1, 1) if self.Q.ndim == 1 else self.Q,
                         W_identity, self.theta_y, self.g_y,
                         kernel_type=self.kernel_type
                     )
                 else:
-                    self.tau2 = estimate_tau2_MLE_Dgen(
+                    self.tau2 = self.timing.call("tau2_y", estimate_tau2_MLE_Dgen, 
                         self.Y, self.Q, W_identity, self.theta_y, self.g_y,
                         kernel_type=self.kernel_type
                     )
             else:
                 if self.D == 1:
-                    self.tau2 = sample_tau2(
+                    self.tau2 = self.timing.call("tau2_y", sample_tau2, 
                         self.Y, self.Q.reshape(-1, 1) if self.Q.ndim == 1 else self.Q,
                         W_identity, self.tau2,
                         self.theta_y, self.g_y, self.alpha1, self.alpha2,
                         kernel_type=self.kernel_type
                     )
                 else:
-                    self.tau2 = sample_tau2_Dgen(
+                    self.tau2 = self.timing.call("tau2_y", sample_tau2_Dgen, 
                         self.Y, self.Q, W_identity, self.tau2,
                         self.theta_y, self.g_y, self.alpha1, self.alpha2,
                         kernel_type=self.kernel_type
                     )
             
+            # theta_y
+            if self.use_mle_theta_y:
+                if self.D == 1:
+                    self.theta_y = self.timing.call("theta_y", estimate_theta_D_MLE, 
+                        self.Y, self.Q.reshape(-1, 1) if self.Q.ndim == 1 else self.Q,
+                        W_identity, self.g_y, self.tau2,
+                        kernel_type=self.kernel_type
+                    )
+                else:
+                    self.theta_y = self.timing.call("theta_y", estimate_theta_D_MLE_Dgen, 
+                        self.Y, self.Q, W_identity, self.g_y, self.tau2, self.D,
+                        n_grid=20, kernel_type=self.kernel_type
+                    )
+            else:
+                # Evaluate the output GP on all Q columns, including separable kernels.
+                if self.D == 1:
+                    self.theta_y = self.timing.call("theta_y", sample_theta_D,
+                        self.Y, self.Q.reshape(-1, 1) if self.Q.ndim == 1 else self.Q,
+                        W_identity, self.theta_y,
+                        self.tau2, self.g_y, self.gamma1, self.gamma2_y,
+                        self.l, self.u, kernel_type=self.kernel_type
+                    )
+                else:
+                    self.theta_y = self.timing.call("theta_y", sample_theta_D_Dgen,
+                        self.Y, self.Q, np.eye(self.n), self.theta_y,
+                        self.tau2, self.g_y, self.gamma1, self.gamma2_y,
+                        self.l, self.u, kernel_type=self.kernel_type
+                    )
+
             # g_y
             if self.use_mle_g_y:
                 if self.D == 1:
-                    self.g_y = estimate_g_MLE(
+                    self.g_y = self.timing.call("g_y", estimate_g_MLE, 
                         self.Y, self.Q.reshape(-1, 1) if self.Q.ndim == 1 else self.Q,
                         W_identity, self.theta_y, self.tau2,
                         n_grid=20, kernel_type=self.kernel_type
                     )
                 else:
-                    self.g_y = estimate_g_MLE_Dgen(
+                    self.g_y = self.timing.call("g_y", estimate_g_MLE_Dgen, 
                         self.Y, self.Q, W_identity, self.theta_y, self.tau2,
                         n_grid=20, kernel_type=self.kernel_type
                     )
             else:
                 if self.D == 1:
-                    self.g_y = sample_g(
+                    self.g_y = self.timing.call("g_y", sample_g, 
                         self.Y, self.Q.reshape(-1, 1) if self.Q.ndim == 1 else self.Q,
                         W_identity, self.g_y,
                         self.theta_y, self.tau2, self.beta1, self.beta2,
                         self.l, self.u, kernel_type=self.kernel_type
                     )
                 else:
-                    self.g_y = sample_g_Dgen(
+                    self.g_y = self.timing.call("g_y", sample_g_Dgen, 
                         self.Y, self.Q, W_identity, self.g_y,
                         self.theta_y, self.tau2, self.beta1, self.beta2,
                         self.l, self.u, kernel_type=self.kernel_type
                     )
             
-            # theta_y
-            if self.use_mle_theta_y:
-                if self.D == 1:
-                    self.theta_y = estimate_theta_D_MLE(
-                        self.Y, self.Q.reshape(-1, 1) if self.Q.ndim == 1 else self.Q,
-                        W_identity, self.g_y, self.tau2,
-                        kernel_type=self.kernel_type
-                    )
-                else:
-                    self.theta_y = estimate_theta_D_MLE_Dgen(
-                        self.Y, self.Q, W_identity, self.g_y, self.tau2, self.D,
-                        n_grid=20, kernel_type=self.kernel_type
-                    )
-            else:
-                # For separable kernels, sample dimension-wise
-                if 'separable' in self.kernel_type and self.D > 1:
-                    for m in range(self.D):
-                        Q_m = self.Q[:, m].reshape(-1, 1)  # (n, 1)
-                        W_identity_m = np.array([[1.0]])  # (1, 1)
-                        
-                        theta_m_new = sample_theta_D_Dgen(
-                            self.Y, Q_m, W_identity_m,
-                            np.array([self.theta_y[m]]),
-                            self.tau2, self.g_y,
-                            self.gamma1, self.gamma2_y,
-                            self.l, self.u,
-                            kernel_type=self.kernel_type
-                        )
-                        self.theta_y[m] = theta_m_new[0]
-                else:
-                    # For isotropic or D=1, sample full vector/scalar
-                    if self.D == 1:
-                        self.theta_y = sample_theta_D(
-                            self.Y, self.Q.reshape(-1, 1) if self.Q.ndim == 1 else self.Q,
-                            W_identity, self.theta_y,
-                            self.tau2, self.g_y, self.gamma1, self.gamma2_y,
-                            self.l, self.u, kernel_type=self.kernel_type
-                        )
-                    else:
-                        self.theta_y = sample_theta_D_Dgen(
-                            self.Y, self.Q, W_identity, self.theta_y,
-                            self.tau2, self.g_y, self.gamma1, self.gamma2_y,
-                            self.l, self.u, kernel_type=self.kernel_type
-                        )
-            
-            # Save samples
-            if iter >= self.burn_in and (iter - self.burn_in) % self.thin == 0:
+
+            # Thin first, then discard burn_in thinned samples.
+            self.timing.finish_iteration(
+                iter, save_idx if (iter + 1) % self.thin == 0 and (iter + 1) // self.thin > self.burn_in else None,
+            )
+            if (iter + 1) % self.thin == 0 and (iter + 1) // self.thin > self.burn_in:
                 self.tau2_samples[save_idx] = self.tau2
                 self.g_y_samples[save_idx] = self.g_y
                 if self.D == 1:
@@ -596,7 +594,9 @@ class GibbsSampler3Layer_No_W:
                  g_r_init: Union[float, np.ndarray] = 0.00009,
                  theta_y_init: Union[float, np.ndarray] = 1.0,
                  theta_q_init: Union[float, np.ndarray] = 1.0,
-                 theta_r_init: Union[float, np.ndarray] = 1.0):
+                 theta_r_init: Union[float, np.ndarray] = 1.0,
+                 Q_init: Optional[np.ndarray] = None,
+                 R_init: Optional[np.ndarray] = None):
         """
         Initialize 3-layer Gibbs sampler without W.
         
@@ -604,7 +604,7 @@ class GibbsSampler3Layer_No_W:
             Y: Response vector (n,)
             X: Design matrix (n, p) - used directly (no projection)
             n_iterations: Total MCMC iterations
-            burn_in: Burn-in period
+            burn_in: Number of thinned samples to discard
             thin: Thinning interval
             use_mle_tau2: Use MLE for τ²_y instead of MCMC (default: False)
             use_mle_g_y: Use MLE for g_y instead of MCMC (default: False)
@@ -656,12 +656,14 @@ class GibbsSampler3Layer_No_W:
         self.g_y_init = float(g_y_init)
         self.g_q_fixed = _initial_value(g_q_init, self.D)
         self.g_r_fixed = _initial_value(g_r_init, self.D)
-        self.theta_y_init = _initial_value(theta_y_init, self.D)
+        self.theta_y_init = lengthscale_initial_value(theta_y_init,self.D,self.kernel_type,name='theta_y_init')
         self.theta_q_init = _initial_value(theta_q_init, self.D)
         self.theta_r_init = _initial_value(theta_r_init, self.D)
+        self.Q_init = Q_init
+        self.R_init = R_init
         
         # Storage
-        self.n_saved = (n_iterations - burn_in) // thin
+        self.n_saved = (n_iterations // thin) - burn_in
         self._initialize_storage()
         self._initialize_parameters()
     
@@ -680,7 +682,7 @@ class GibbsSampler3Layer_No_W:
             self.Q_samples = np.zeros((self.n_saved, self.n))
             self.R_samples = np.zeros((self.n_saved, self.n))
         else:
-            self.theta_y_samples = np.zeros((self.n_saved, self.D))
+            self.theta_y_samples = np.zeros((self.n_saved, lengthscale_count(self.kernel_type,self.D)))
             self.theta_q_samples = np.zeros((self.n_saved, self.D))
             self.theta_r_samples = np.zeros((self.n_saved, self.D))
             self.g_q_samples = np.zeros((self.n_saved, self.D))
@@ -692,14 +694,12 @@ class GibbsSampler3Layer_No_W:
     
     def _initialize_parameters(self):
         """Initialize parameter starting values."""
-        # Initialize R and Q as copy of X (or first column if D=1)
-        if self.D == 1:
-            self.R = self.X[:, 0].copy()
-            self.Q = self.R.copy()
-        else:
-            self.R = self.X.copy()
-            self.Q = self.R.copy()
-        
+        # Independent standard-Normal starts, or explicit profile overrides.
+        R_start = latent_initial_value(self.R_init, n_train=self.n, D=self.D, name="R_init")
+        self.R = R_start[:,0] if self.D == 1 else R_start
+        Q_start = latent_initial_value(self.Q_init, n_train=self.n, D=self.D, name="Q_init")
+        self.Q = Q_start[:,0] if self.D == 1 else Q_start
+
         # Y layer hyperparameters
         self.tau2 = self.tau2_y_init
         self.g_y = self.g_y_init
@@ -779,6 +779,7 @@ class GibbsSampler3Layer_No_W:
     
     def run(self, verbose: bool = True) -> Dict:
         """Run the Gibbs sampler."""
+        self.timing = SamplerTiming(self.n_iterations, self.n_saved)
         save_idx = 0
         start_time = time.time()
         
@@ -798,6 +799,7 @@ class GibbsSampler3Layer_No_W:
         W_identity = np.eye(self.D)
         
         for iter in range(self.n_iterations):
+            self.timing.start_iteration()
             # Sample hyperparameters for R layer (always MCMC, dimension-wise for separable)
             # The variant keeps latent nugget and variance fixed at configured values.
             # Only theta_r is sampled per dimension
@@ -816,26 +818,26 @@ class GibbsSampler3Layer_No_W:
                     X_m = self.X.reshape(-1, 1) if self.X.ndim == 1 else self.X
                     W_identity_m = np.array([[1.0]])
                     
-                    theta_m_new = sample_theta_D(
+                    theta_m_new = self.timing.call("theta_r", sample_theta_D, 
                         R_m, X_m, W_identity_m, np.array([self.theta_r]),
                         self.tau2_r, self.g_r, self.gamma1, self.gamma2_r,
                         self.l, self.u, kernel_type=self.kernel_type
-                    )
+                    , _acceptance_component=m)
                     self.theta_r = theta_m_new[0] if hasattr(theta_m_new, '__len__') else theta_m_new
                 else:
                     R_m = self.R[:, m]  # (n,)
                     X_m = self.X[:, m].reshape(-1, 1)  # (n, 1)
                     W_identity_m = np.array([[1.0]])  # (1, 1)
                     
-                    theta_m_new = sample_theta_D_Dgen(
+                    theta_m_new = self.timing.call("theta_r", sample_theta_D_Dgen, 
                         R_m, X_m, W_identity_m, np.array([self.theta_r[m]]),
                         self.tau2_r[m], self.g_r[m], self.gamma1, self.gamma2_r,
                         self.l, self.u, kernel_type=self.kernel_type
-                    )
+                    , _acceptance_component=m)
                     self.theta_r[m] = theta_m_new[0]
             
             # Sample R using ESS
-            self._sample_R()
+            self.timing.call("R", self._sample_R)
             
             # Sample hyperparameters for Q layer (always MCMC, dimension-wise for separable)
             # The variant keeps latent nugget and variance fixed at configured values.
@@ -855,131 +857,119 @@ class GibbsSampler3Layer_No_W:
                     R_m = self.R.reshape(-1, 1) if self.R.ndim == 1 else self.R
                     W_identity_m = np.array([[1.0]])
                     
-                    theta_m_new = sample_theta_D(
+                    theta_m_new = self.timing.call("theta_q", sample_theta_D, 
                         Q_m, R_m, W_identity_m, np.array([self.theta_q]),
                         self.tau2_q, self.g_q, self.gamma1, self.gamma2_q,
                         self.l, self.u, kernel_type=self.kernel_type
-                    )
+                    , _acceptance_component=m)
                     self.theta_q = theta_m_new[0] if hasattr(theta_m_new, '__len__') else theta_m_new
                 else:
                     Q_m = self.Q[:, m]  # (n,)
                     R_m = self.R[:, m].reshape(-1, 1)  # (n, 1)
                     W_identity_m = np.array([[1.0]])  # (1, 1)
                     
-                    theta_m_new = sample_theta_D_Dgen(
+                    theta_m_new = self.timing.call("theta_q", sample_theta_D_Dgen, 
                         Q_m, R_m, W_identity_m, np.array([self.theta_q[m]]),
                         self.tau2_q[m], self.g_q[m], self.gamma1, self.gamma2_q,
                         self.l, self.u, kernel_type=self.kernel_type
-                    )
+                    , _acceptance_component=m)
                     self.theta_q[m] = theta_m_new[0]
             
             # Sample Q using ESS
-            self._sample_Q()
+            self.timing.call("Q", self._sample_Q)
             
             # Sample/estimate hyperparameters for Y layer (with individual MLE options)
             # tau2_y
             if self.use_mle_tau2:
                 if self.D == 1:
-                    self.tau2 = estimate_tau2_MLE(
+                    self.tau2 = self.timing.call("tau2_y", estimate_tau2_MLE, 
                         self.Y, self.Q.reshape(-1, 1) if self.Q.ndim == 1 else self.Q,
                         W_identity, self.theta_y, self.g_y,
                         kernel_type=self.kernel_type
                     )
                 else:
-                    self.tau2 = estimate_tau2_MLE_Dgen(
+                    self.tau2 = self.timing.call("tau2_y", estimate_tau2_MLE_Dgen, 
                         self.Y, self.Q, W_identity, self.theta_y, self.g_y,
                         kernel_type=self.kernel_type
                     )
             else:
                 if self.D == 1:
-                    self.tau2 = sample_tau2(
+                    self.tau2 = self.timing.call("tau2_y", sample_tau2, 
                         self.Y, self.Q.reshape(-1, 1) if self.Q.ndim == 1 else self.Q,
                         W_identity, self.tau2,
                         self.theta_y, self.g_y, self.alpha1, self.alpha2,
                         kernel_type=self.kernel_type
                     )
                 else:
-                    self.tau2 = sample_tau2_Dgen(
+                    self.tau2 = self.timing.call("tau2_y", sample_tau2_Dgen, 
                         self.Y, self.Q, W_identity, self.tau2,
                         self.theta_y, self.g_y, self.alpha1, self.alpha2,
                         kernel_type=self.kernel_type
                     )
             
+            # theta_y
+            if self.use_mle_theta_y:
+                if self.D == 1:
+                    self.theta_y = self.timing.call("theta_y", estimate_theta_D_MLE, 
+                        self.Y, self.Q.reshape(-1, 1) if self.Q.ndim == 1 else self.Q,
+                        W_identity, self.g_y, self.tau2,
+                        kernel_type=self.kernel_type
+                    )
+                else:
+                    self.theta_y = self.timing.call("theta_y", estimate_theta_D_MLE_Dgen, 
+                        self.Y, self.Q, W_identity, self.g_y, self.tau2, self.D,
+                        n_grid=20, kernel_type=self.kernel_type
+                    )
+            else:
+                # Evaluate the output GP on all Q columns, including separable kernels.
+                if self.D == 1:
+                    self.theta_y = self.timing.call("theta_y", sample_theta_D,
+                        self.Y, self.Q.reshape(-1, 1) if self.Q.ndim == 1 else self.Q,
+                        W_identity, self.theta_y,
+                        self.tau2, self.g_y, self.gamma1, self.gamma2_y,
+                        self.l, self.u, kernel_type=self.kernel_type
+                    )
+                else:
+                    self.theta_y = self.timing.call("theta_y", sample_theta_D_Dgen,
+                        self.Y, self.Q, np.eye(self.n), self.theta_y,
+                        self.tau2, self.g_y, self.gamma1, self.gamma2_y,
+                        self.l, self.u, kernel_type=self.kernel_type
+                    )
+
             # g_y
             if self.use_mle_g_y:
                 if self.D == 1:
-                    self.g_y = estimate_g_MLE(
+                    self.g_y = self.timing.call("g_y", estimate_g_MLE, 
                         self.Y, self.Q.reshape(-1, 1) if self.Q.ndim == 1 else self.Q,
                         W_identity, self.theta_y, self.tau2,
                         n_grid=20, kernel_type=self.kernel_type
                     )
                 else:
-                    self.g_y = estimate_g_MLE_Dgen(
+                    self.g_y = self.timing.call("g_y", estimate_g_MLE_Dgen, 
                         self.Y, self.Q, W_identity, self.theta_y, self.tau2,
                         n_grid=20, kernel_type=self.kernel_type
                     )
             else:
                 if self.D == 1:
-                    self.g_y = sample_g(
+                    self.g_y = self.timing.call("g_y", sample_g, 
                         self.Y, self.Q.reshape(-1, 1) if self.Q.ndim == 1 else self.Q,
                         W_identity, self.g_y,
                         self.theta_y, self.tau2, self.beta1, self.beta2,
                         self.l, self.u, kernel_type=self.kernel_type
                     )
                 else:
-                    self.g_y = sample_g_Dgen(
+                    self.g_y = self.timing.call("g_y", sample_g_Dgen, 
                         self.Y, self.Q, W_identity, self.g_y,
                         self.theta_y, self.tau2, self.beta1, self.beta2,
                         self.l, self.u, kernel_type=self.kernel_type
                     )
             
-            # theta_y
-            if self.use_mle_theta_y:
-                if self.D == 1:
-                    self.theta_y = estimate_theta_D_MLE(
-                        self.Y, self.Q.reshape(-1, 1) if self.Q.ndim == 1 else self.Q,
-                        W_identity, self.g_y, self.tau2,
-                        kernel_type=self.kernel_type
-                    )
-                else:
-                    self.theta_y = estimate_theta_D_MLE_Dgen(
-                        self.Y, self.Q, W_identity, self.g_y, self.tau2, self.D,
-                        n_grid=20, kernel_type=self.kernel_type
-                    )
-            else:
-                # For separable kernels, sample dimension-wise
-                if 'separable' in self.kernel_type and self.D > 1:
-                    for m in range(self.D):
-                        Q_m = self.Q[:, m].reshape(-1, 1)  # (n, 1)
-                        W_identity_m = np.array([[1.0]])  # (1, 1)
-                        
-                        theta_m_new = sample_theta_D_Dgen(
-                            self.Y, Q_m, W_identity_m,
-                            np.array([self.theta_y[m]]),
-                            self.tau2, self.g_y,
-                            self.gamma1, self.gamma2_y,
-                            self.l, self.u,
-                            kernel_type=self.kernel_type
-                        )
-                        self.theta_y[m] = theta_m_new[0]
-                else:
-                    # For isotropic or D=1, sample full vector/scalar
-                    if self.D == 1:
-                        self.theta_y = sample_theta_D(
-                            self.Y, self.Q.reshape(-1, 1) if self.Q.ndim == 1 else self.Q,
-                            W_identity, self.theta_y,
-                            self.tau2, self.g_y, self.gamma1, self.gamma2_y,
-                            self.l, self.u, kernel_type=self.kernel_type
-                        )
-                    else:
-                        self.theta_y = sample_theta_D_Dgen(
-                            self.Y, self.Q, W_identity, self.theta_y,
-                            self.tau2, self.g_y, self.gamma1, self.gamma2_y,
-                            self.l, self.u, kernel_type=self.kernel_type
-                        )
-            
-            # Save samples
-            if iter >= self.burn_in and (iter - self.burn_in) % self.thin == 0:
+
+            # Thin first, then discard burn_in thinned samples.
+            self.timing.finish_iteration(
+                iter, save_idx if (iter + 1) % self.thin == 0 and (iter + 1) // self.thin > self.burn_in else None,
+            )
+            if (iter + 1) % self.thin == 0 and (iter + 1) // self.thin > self.burn_in:
                 self.tau2_samples[save_idx] = self.tau2
                 self.g_y_samples[save_idx] = self.g_y
                 if self.D == 1:
@@ -1073,7 +1063,9 @@ class GibbsSampler3Layer_No_W_Selective:
                  g_r_init: Union[float, np.ndarray] = 0.00009,
                  theta_y_init: Union[float, np.ndarray] = 1.0,
                  theta_q_init: Union[float, np.ndarray] = 1.0,
-                 theta_r_init: Union[float, np.ndarray] = 1.0):
+                 theta_r_init: Union[float, np.ndarray] = 1.0,
+                 Q_init: Optional[np.ndarray] = None,
+                 R_init: Optional[np.ndarray] = None):
         """
         Initialize 3-layer Gibbs sampler without W, using selected columns.
         
@@ -1082,7 +1074,7 @@ class GibbsSampler3Layer_No_W_Selective:
             X: Design matrix (n, p)
             D: Number of columns to use from X (must be <= p)
             n_iterations: Total MCMC iterations
-            burn_in: Burn-in period
+            burn_in: Number of thinned samples to discard
             thin: Thinning interval
             use_mle_tau2: Use MLE for τ²_y instead of MCMC (default: False)
             use_mle_g_y: Use MLE for g_y instead of MCMC (default: False)
@@ -1152,12 +1144,14 @@ class GibbsSampler3Layer_No_W_Selective:
         self.g_y_init = float(g_y_init)
         self.g_q_fixed = _initial_value(g_q_init, self.D)
         self.g_r_fixed = _initial_value(g_r_init, self.D)
-        self.theta_y_init = _initial_value(theta_y_init, self.D)
+        self.theta_y_init = lengthscale_initial_value(theta_y_init,self.D,self.kernel_type,name='theta_y_init')
         self.theta_q_init = _initial_value(theta_q_init, self.D)
         self.theta_r_init = _initial_value(theta_r_init, self.D)
+        self.Q_init = Q_init
+        self.R_init = R_init
         
         # Storage
-        self.n_saved = (n_iterations - burn_in) // thin
+        self.n_saved = (n_iterations // thin) - burn_in
         self._initialize_storage()
         self._initialize_parameters()
     
@@ -1176,7 +1170,7 @@ class GibbsSampler3Layer_No_W_Selective:
             self.Q_samples = np.zeros((self.n_saved, self.n))
             self.R_samples = np.zeros((self.n_saved, self.n))
         else:
-            self.theta_y_samples = np.zeros((self.n_saved, self.D))
+            self.theta_y_samples = np.zeros((self.n_saved, lengthscale_count(self.kernel_type,self.D)))
             self.theta_q_samples = np.zeros((self.n_saved, self.D))
             self.theta_r_samples = np.zeros((self.n_saved, self.D))
             self.g_q_samples = np.zeros((self.n_saved, self.D))
@@ -1188,14 +1182,12 @@ class GibbsSampler3Layer_No_W_Selective:
     
     def _initialize_parameters(self):
         """Initialize parameter starting values."""
-        # Initialize R and Q as copy of X_selected
-        if self.D == 1:
-            self.R = self.X_selected[:, 0].copy()
-            self.Q = self.R.copy()
-        else:
-            self.R = self.X_selected.copy()
-            self.Q = self.R.copy()
-        
+        # Independent standard-Normal starts, or explicit profile overrides.
+        R_start = latent_initial_value(self.R_init, n_train=self.n, D=self.D, name="R_init")
+        self.R = R_start[:,0] if self.D == 1 else R_start
+        Q_start = latent_initial_value(self.Q_init, n_train=self.n, D=self.D, name="Q_init")
+        self.Q = Q_start[:,0] if self.D == 1 else Q_start
+
         # Y layer hyperparameters
         self.tau2 = self.tau2_y_init
         self.g_y = self.g_y_init
@@ -1275,6 +1267,7 @@ class GibbsSampler3Layer_No_W_Selective:
     
     def run(self, verbose: bool = True) -> Dict:
         """Run the Gibbs sampler."""
+        self.timing = SamplerTiming(self.n_iterations, self.n_saved)
         save_idx = 0
         start_time = time.time()
         
@@ -1294,6 +1287,7 @@ class GibbsSampler3Layer_No_W_Selective:
         W_identity = np.eye(self.D)
         
         for iter in range(self.n_iterations):
+            self.timing.start_iteration()
             # Sample hyperparameters for R layer (always MCMC, dimension-wise for separable)
             # The variant keeps latent nugget and variance fixed at configured values.
             # Only theta_r is sampled per dimension
@@ -1312,26 +1306,26 @@ class GibbsSampler3Layer_No_W_Selective:
                     X_m = self.X_selected.reshape(-1, 1) if self.X_selected.ndim == 1 else self.X_selected
                     W_identity_m = np.array([[1.0]])
                     
-                    theta_m_new = sample_theta_D(
+                    theta_m_new = self.timing.call("theta_r", sample_theta_D, 
                         R_m, X_m, W_identity_m, np.array([self.theta_r]),
                         self.tau2_r, self.g_r, self.gamma1, self.gamma2_r,
                         self.l, self.u, kernel_type=self.kernel_type
-                    )
+                    , _acceptance_component=m)
                     self.theta_r = theta_m_new[0] if hasattr(theta_m_new, '__len__') else theta_m_new
                 else:
                     R_m = self.R[:, m]  # (n,)
                     X_m = self.X_selected[:, m].reshape(-1, 1)  # (n, 1)
                     W_identity_m = np.array([[1.0]])  # (1, 1)
                     
-                    theta_m_new = sample_theta_D_Dgen(
+                    theta_m_new = self.timing.call("theta_r", sample_theta_D_Dgen, 
                         R_m, X_m, W_identity_m, np.array([self.theta_r[m]]),
                         self.tau2_r[m], self.g_r[m], self.gamma1, self.gamma2_r,
                         self.l, self.u, kernel_type=self.kernel_type
-                    )
+                    , _acceptance_component=m)
                     self.theta_r[m] = theta_m_new[0]
             
             # Sample R using ESS
-            self._sample_R()
+            self.timing.call("R", self._sample_R)
             
             # Sample hyperparameters for Q layer (always MCMC, dimension-wise for separable)
             # The variant keeps latent nugget and variance fixed at configured values.
@@ -1351,131 +1345,119 @@ class GibbsSampler3Layer_No_W_Selective:
                     R_m = self.R.reshape(-1, 1) if self.R.ndim == 1 else self.R
                     W_identity_m = np.array([[1.0]])
                     
-                    theta_m_new = sample_theta_D(
+                    theta_m_new = self.timing.call("theta_q", sample_theta_D, 
                         Q_m, R_m, W_identity_m, np.array([self.theta_q]),
                         self.tau2_q, self.g_q, self.gamma1, self.gamma2_q,
                         self.l, self.u, kernel_type=self.kernel_type
-                    )
+                    , _acceptance_component=m)
                     self.theta_q = theta_m_new[0] if hasattr(theta_m_new, '__len__') else theta_m_new
                 else:
                     Q_m = self.Q[:, m]  # (n,)
                     R_m = self.R[:, m].reshape(-1, 1)  # (n, 1)
                     W_identity_m = np.array([[1.0]])  # (1, 1)
                     
-                    theta_m_new = sample_theta_D_Dgen(
+                    theta_m_new = self.timing.call("theta_q", sample_theta_D_Dgen, 
                         Q_m, R_m, W_identity_m, np.array([self.theta_q[m]]),
                         self.tau2_q[m], self.g_q[m], self.gamma1, self.gamma2_q,
                         self.l, self.u, kernel_type=self.kernel_type
-                    )
+                    , _acceptance_component=m)
                     self.theta_q[m] = theta_m_new[0]
             
             # Sample Q using ESS
-            self._sample_Q()
+            self.timing.call("Q", self._sample_Q)
             
             # Sample/estimate hyperparameters for Y layer (with individual MLE options)
             # tau2_y
             if self.use_mle_tau2:
                 if self.D == 1:
-                    self.tau2 = estimate_tau2_MLE(
+                    self.tau2 = self.timing.call("tau2_y", estimate_tau2_MLE, 
                         self.Y, self.Q.reshape(-1, 1) if self.Q.ndim == 1 else self.Q,
                         W_identity, self.theta_y, self.g_y,
                         kernel_type=self.kernel_type
                     )
                 else:
-                    self.tau2 = estimate_tau2_MLE_Dgen(
+                    self.tau2 = self.timing.call("tau2_y", estimate_tau2_MLE_Dgen, 
                         self.Y, self.Q, W_identity, self.theta_y, self.g_y,
                         kernel_type=self.kernel_type
                     )
             else:
                 if self.D == 1:
-                    self.tau2 = sample_tau2(
+                    self.tau2 = self.timing.call("tau2_y", sample_tau2, 
                         self.Y, self.Q.reshape(-1, 1) if self.Q.ndim == 1 else self.Q,
                         W_identity, self.tau2,
                         self.theta_y, self.g_y, self.alpha1, self.alpha2,
                         kernel_type=self.kernel_type
                     )
                 else:
-                    self.tau2 = sample_tau2_Dgen(
+                    self.tau2 = self.timing.call("tau2_y", sample_tau2_Dgen, 
                         self.Y, self.Q, W_identity, self.tau2,
                         self.theta_y, self.g_y, self.alpha1, self.alpha2,
                         kernel_type=self.kernel_type
                     )
             
+            # theta_y
+            if self.use_mle_theta_y:
+                if self.D == 1:
+                    self.theta_y = self.timing.call("theta_y", estimate_theta_D_MLE, 
+                        self.Y, self.Q.reshape(-1, 1) if self.Q.ndim == 1 else self.Q,
+                        W_identity, self.g_y, self.tau2,
+                        kernel_type=self.kernel_type
+                    )
+                else:
+                    self.theta_y = self.timing.call("theta_y", estimate_theta_D_MLE_Dgen, 
+                        self.Y, self.Q, W_identity, self.g_y, self.tau2, self.D,
+                        n_grid=20, kernel_type=self.kernel_type
+                    )
+            else:
+                # Evaluate the output GP on all Q columns, including separable kernels.
+                if self.D == 1:
+                    self.theta_y = self.timing.call("theta_y", sample_theta_D,
+                        self.Y, self.Q.reshape(-1, 1) if self.Q.ndim == 1 else self.Q,
+                        W_identity, self.theta_y,
+                        self.tau2, self.g_y, self.gamma1, self.gamma2_y,
+                        self.l, self.u, kernel_type=self.kernel_type
+                    )
+                else:
+                    self.theta_y = self.timing.call("theta_y", sample_theta_D_Dgen,
+                        self.Y, self.Q, np.eye(self.n), self.theta_y,
+                        self.tau2, self.g_y, self.gamma1, self.gamma2_y,
+                        self.l, self.u, kernel_type=self.kernel_type
+                    )
+
             # g_y
             if self.use_mle_g_y:
                 if self.D == 1:
-                    self.g_y = estimate_g_MLE(
+                    self.g_y = self.timing.call("g_y", estimate_g_MLE, 
                         self.Y, self.Q.reshape(-1, 1) if self.Q.ndim == 1 else self.Q,
                         W_identity, self.theta_y, self.tau2,
                         n_grid=20, kernel_type=self.kernel_type
                     )
                 else:
-                    self.g_y = estimate_g_MLE_Dgen(
+                    self.g_y = self.timing.call("g_y", estimate_g_MLE_Dgen, 
                         self.Y, self.Q, W_identity, self.theta_y, self.tau2,
                         n_grid=20, kernel_type=self.kernel_type
                     )
             else:
                 if self.D == 1:
-                    self.g_y = sample_g(
+                    self.g_y = self.timing.call("g_y", sample_g, 
                         self.Y, self.Q.reshape(-1, 1) if self.Q.ndim == 1 else self.Q,
                         W_identity, self.g_y,
                         self.theta_y, self.tau2, self.beta1, self.beta2,
                         self.l, self.u, kernel_type=self.kernel_type
                     )
                 else:
-                    self.g_y = sample_g_Dgen(
+                    self.g_y = self.timing.call("g_y", sample_g_Dgen, 
                         self.Y, self.Q, W_identity, self.g_y,
                         self.theta_y, self.tau2, self.beta1, self.beta2,
                         self.l, self.u, kernel_type=self.kernel_type
                     )
             
-            # theta_y
-            if self.use_mle_theta_y:
-                if self.D == 1:
-                    self.theta_y = estimate_theta_D_MLE(
-                        self.Y, self.Q.reshape(-1, 1) if self.Q.ndim == 1 else self.Q,
-                        W_identity, self.g_y, self.tau2,
-                        kernel_type=self.kernel_type
-                    )
-                else:
-                    self.theta_y = estimate_theta_D_MLE_Dgen(
-                        self.Y, self.Q, W_identity, self.g_y, self.tau2, self.D,
-                        n_grid=20, kernel_type=self.kernel_type
-                    )
-            else:
-                # For separable kernels, sample dimension-wise
-                if 'separable' in self.kernel_type and self.D > 1:
-                    for m in range(self.D):
-                        Q_m = self.Q[:, m].reshape(-1, 1)  # (n, 1)
-                        W_identity_m = np.array([[1.0]])  # (1, 1)
-                        
-                        theta_m_new = sample_theta_D_Dgen(
-                            self.Y, Q_m, W_identity_m,
-                            np.array([self.theta_y[m]]),
-                            self.tau2, self.g_y,
-                            self.gamma1, self.gamma2_y,
-                            self.l, self.u,
-                            kernel_type=self.kernel_type
-                        )
-                        self.theta_y[m] = theta_m_new[0]
-                else:
-                    # For isotropic or D=1, sample full vector/scalar
-                    if self.D == 1:
-                        self.theta_y = sample_theta_D(
-                            self.Y, self.Q.reshape(-1, 1) if self.Q.ndim == 1 else self.Q,
-                            W_identity, self.theta_y,
-                            self.tau2, self.g_y, self.gamma1, self.gamma2_y,
-                            self.l, self.u, kernel_type=self.kernel_type
-                        )
-                    else:
-                        self.theta_y = sample_theta_D_Dgen(
-                            self.Y, self.Q, W_identity, self.theta_y,
-                            self.tau2, self.g_y, self.gamma1, self.gamma2_y,
-                            self.l, self.u, kernel_type=self.kernel_type
-                        )
-            
-            # Save samples
-            if iter >= self.burn_in and (iter - self.burn_in) % self.thin == 0:
+
+            # Thin first, then discard burn_in thinned samples.
+            self.timing.finish_iteration(
+                iter, save_idx if (iter + 1) % self.thin == 0 and (iter + 1) // self.thin > self.burn_in else None,
+            )
+            if (iter + 1) % self.thin == 0 and (iter + 1) // self.thin > self.burn_in:
                 self.tau2_samples[save_idx] = self.tau2
                 self.g_y_samples[save_idx] = self.g_y
                 if self.D == 1:

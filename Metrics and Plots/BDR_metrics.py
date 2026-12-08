@@ -13,9 +13,63 @@ This module contains all performance metrics used to evaluate GP models:
 """
 
 import numpy as np
+from scipy.linalg import cho_factor, cho_solve
 from scipy.stats import norm
-from typing import Optional
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 import os
+
+CRPS_CONVENTION = "positive_crps_lower_is_better"
+
+
+def positive_crps_results(results: Mapping[str, Any]) -> Dict[str, Any]:
+    """Convert legacy signed CRPS reports without modifying saved draws.
+
+    Both old negative scores and new nonnegative losses are supported.
+    Reversing a summary's sign also exchanges its interval endpoints; SD and
+    sample counts are unchanged. Other numeric arrays are shared, untouched.
+    """
+    def scalar(value):
+        return None if value is None else abs(float(value))
+
+    def summary(value):
+        converted = dict(value)
+        anchor = next((value[key] for key in ('mean','median','ci_lower','ci_upper')
+                       if value.get(key) is not None and float(value[key])!=0), 0)
+        if float(anchor)<0:
+            for key in ('mean','median'):
+                if converted.get(key) is not None:
+                    converted[key] = -float(converted[key])
+            for lower,upper in (('ci_lower','ci_upper'),('2.5%','97.5%')):
+                if lower in value and upper in value:
+                    converted[lower] = None if value[upper] is None else -float(value[upper])
+                    converted[upper] = None if value[lower] is None else -float(value[lower])
+        return converted
+
+    def visit(value):
+        if isinstance(value, Mapping):
+            converted = {}
+            for key,item in value.items():
+                name = str(key).lower()
+                if name=='crps_convention':
+                    converted[key] = CRPS_CONVENTION
+                elif name=='crps':
+                    converted[key] = summary(item) if isinstance(item,Mapping) else scalar(item)
+                elif name=='crps_mean':
+                    converted[key] = scalar(item) if item not in (None,'') else item
+                elif name=='crps_samples':
+                    converted[key] = np.abs(np.asarray(item,dtype=float))
+                else:
+                    converted[key] = visit(item)
+            return converted
+        if isinstance(value,list):
+            return [visit(item) for item in value]
+        if isinstance(value,tuple):
+            return tuple(visit(item) for item in value)
+        return value
+
+    converted = visit(results)
+    converted['crps_convention'] = CRPS_CONVENTION
+    return converted
 
 
 def compute_RMSPE(y_true: np.ndarray, y_pred: np.ndarray) -> float:
@@ -57,7 +111,7 @@ def compute_CRPS(y_true: np.ndarray, y_pred_mean: np.ndarray,
     """
     Continuous Ranked Probability Score (for Gaussian predictive distributions).
     
-    Formula: CRPS = (1/n) Σ σ_i [1/√π - 2φ(z_i) - z_i(2Φ(z_i) - 1)]
+    Formula: CRPS = (1/n) Σ σ_i [z_i(2Φ(z_i) - 1) + 2φ(z_i) - 1/√π]
     where z_i = (y_i - ŷ_i) / σ_i
     
     Args:
@@ -72,7 +126,7 @@ def compute_CRPS(y_true: np.ndarray, y_pred_mean: np.ndarray,
     phi_z = norm.pdf(z)
     Phi_z = norm.cdf(z)
     
-    crps_values = y_pred_std * (1/np.sqrt(np.pi) - 2*phi_z - z*(2*Phi_z - 1))
+    crps_values = y_pred_std * (z*(2*Phi_z - 1) + 2*phi_z - 1/np.sqrt(np.pi))
     return np.mean(crps_values)
 
 
@@ -342,6 +396,153 @@ def compute_iteration_metrics(
         metrics['bic_samples'] = np.asarray(bic_samples)
     
     return metrics
+
+
+def compute_chain_metrics_summary(
+    chains_metrics: Sequence[Mapping[str, Any]],
+) -> List[Dict[str, Dict[str, Any]]]:
+    """Summarize each chain's retained per-draw metric arrays separately.
+
+    The returned list follows the input chain order. Metric names are lowercase
+    for both full models and variants. Statistics use finite values only, with
+    total and finite counts recorded explicitly. SD uses ddof=1 (zero for a
+    single finite draw); quantiles are 0.025 and 0.975. No further burn-in or
+    thinning is applied to these already-retained draws.
+    """
+    metric_names = ("rmspe", "nsme", "crps", "score", "bic", "mlppd", "cp", "alci")
+    summaries = []
+    for chain_metrics in chains_metrics:
+        arrays = {str(key).lower(): value for key, value in chain_metrics.items()}
+        chain_summary = {}
+        for name in metric_names:
+            sample_key = f"{name}_samples"
+            if sample_key not in arrays:
+                continue
+            samples = np.asarray(arrays[sample_key], dtype=float).reshape(-1)
+            finite = samples[np.isfinite(samples)]
+            chain_summary[name] = {
+                "n_samples": int(samples.size),
+                "n_finite": int(finite.size),
+                "mean": float(np.mean(finite)) if finite.size else None,
+                "median": float(np.median(finite)) if finite.size else None,
+                "std": float(np.std(finite, ddof=1)) if finite.size > 1 else (
+                    0.0 if finite.size else None
+                ),
+                "ci_lower": float(np.quantile(finite, 0.025)) if finite.size else None,
+                "ci_upper": float(np.quantile(finite, 0.975)) if finite.size else None,
+            }
+        summaries.append(chain_summary)
+    return summaries
+
+
+def gp_predictive_from_covariances(
+    training_covariance: np.ndarray,
+    cross_covariance: np.ndarray,
+    test_covariance: np.ndarray,
+    y_train: np.ndarray,
+) -> tuple:
+    """Condition a GP using scaled, nugget-inclusive observation covariances."""
+    factor = cho_factor(training_covariance, lower=True)
+    mean = cross_covariance @ cho_solve(factor, np.asarray(y_train).reshape(-1))
+    solved_cross = cho_solve(factor, cross_covariance.T)
+    variance = np.diag(test_covariance) - np.sum(cross_covariance * solved_cross.T, axis=1)
+    scale = max(float(np.max(np.abs(np.diag(test_covariance)))), np.finfo(float).tiny)
+    tolerance = 100 * np.finfo(float).eps * training_covariance.shape[0] * scale
+    if np.any(variance < -tolerance):
+        raise ValueError("GP conditioning produced negative predictive variances.")
+    return mean, np.maximum(variance, 0.0)
+
+
+def compute_normal_predictive_case(
+    chains_metrics: Sequence[Mapping[str, Any]],
+    y_true: np.ndarray,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Draw one pointwise Normal response per retained draw and test point.
+
+    Each chain gets an independent RNG stream. Test points are sampled
+    independently conditional on the parameters, using the marginal predictive
+    variances. The empirical distribution across draws supplies CP, ALCI and
+    CRPS. A single response vector supplies RMSPE/NSME losses, not an interval
+    or density; only those two metrics have per-draw arrays in this case.
+    Stored CRPS is the nonnegative loss, with lower values preferred.
+    """
+    y_true = np.asarray(y_true, dtype=float).reshape(-1)
+    if not np.isfinite(y_true).all() or not y_true.size:
+        raise ValueError("Normal predictive sampling requires finite test responses.")
+    seeds = np.random.SeedSequence(seed).spawn(len(chains_metrics))
+    sampled_chains = []
+    summary_chains = []
+    for chain_idx, (chain, chain_seed) in enumerate(zip(chains_metrics, seeds), start=1):
+        if "y_pred_var_samples" in chain:
+            means = np.asarray(chain["y_pred_samples"], dtype=float).T
+            variances = np.asarray(chain["y_pred_var_samples"], dtype=float).T
+        else:
+            means = np.asarray(chain["pred_means_all"], dtype=float)
+            variances = np.asarray(chain["pred_vars_all"], dtype=float)
+        if means.ndim != 2 or means.shape != variances.shape or means.shape[1] != y_true.size:
+            raise ValueError(f"Chain {chain_idx}: predictive means/variances have incompatible shapes.")
+        if not means.shape[0] or not np.isfinite(means).all() or not np.isfinite(variances).all():
+            raise ValueError(f"Chain {chain_idx}: predictive means/variances must be finite and nonempty.")
+        if np.any(variances < 0):
+            raise ValueError(f"Chain {chain_idx}: predictive variances must be nonnegative.")
+
+        rng = np.random.default_rng(chain_seed)
+        draws = rng.normal(loc=means, scale=np.sqrt(variances))
+        if not np.isfinite(draws).all():
+            raise ValueError(f"Chain {chain_idx}: Normal predictive draws must be finite.")
+        n_samples = draws.shape[0]
+        pred_mean = np.mean(draws, axis=0)
+        bounds = np.quantile(draws, [0.025, 0.975], axis=0).T
+        squared_errors = np.sum((draws - y_true) ** 2, axis=1)
+        total_variation = np.sum((y_true - np.mean(y_true)) ** 2)
+        per_draw = {
+            "rmspe_samples": np.sqrt(squared_errors / y_true.size),
+            "nsme_samples": 1.0 - squared_errors / total_variation if total_variation > 0 else (
+                np.full(n_samples, np.nan)
+            ),
+        }
+
+        # Empirical CRPS = E|X-y| - 0.5 E|X-X'|. Sorting avoids an S-by-S array.
+        ordered = np.sort(draws, axis=0)
+        weights = (2 * np.arange(1, n_samples + 1) - n_samples - 1)[:, None]
+        crps = np.mean(
+            np.mean(np.abs(draws - y_true), axis=0)
+            - np.sum(weights * ordered, axis=0) / n_samples ** 2
+        )
+        point_error = np.sum((y_true - pred_mean) ** 2)
+        metrics = {
+            "rmspe": float(np.sqrt(point_error / y_true.size)),
+            "nsme": float(1.0 - point_error / total_variation) if total_variation > 0 else None,
+            "crps": float(crps),
+            "cp": compute_CP(y_true, bounds[:, 0], bounds[:, 1]),
+            "alci": compute_ALCI(bounds[:, 0], bounds[:, 1]),
+        }
+        per_draw_summary = compute_chain_metrics_summary([per_draw])[0]
+        sampled_chains.append({
+            "chain": chain_idx,
+            "y_pred_samples": draws,
+            "y_pred_mean": pred_mean,
+            "y_pred_var": np.var(draws, axis=0),
+            "y_pred_quantiles": bounds,
+            **metrics,
+            **per_draw,
+        })
+        summary_chains.append({
+            "chain": chain_idx,
+            "n_samples": n_samples,
+            "metrics": metrics,
+            "per_draw_metrics_summary": per_draw_summary,
+        })
+    return {
+        "chains_normal_predictive": sampled_chains,
+        "normal_predictive_summary": {
+            "seed": seed,
+            "sampling": "independent_pointwise_normal",
+            "crps_convention": CRPS_CONVENTION,
+            "chains": summary_chains,
+        },
+    }
 
 
 def _get_r_coda_handles(r_home: Optional[str] = None):

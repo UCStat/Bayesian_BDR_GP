@@ -27,7 +27,9 @@ import argparse
 import csv
 import sys
 import traceback
+import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
@@ -41,34 +43,48 @@ REPO_ROOT = SCRIPT_DIR.parent
 # Add those folders to sys.path so this script can be launched directly.
 for folder in [
     REPO_ROOT,
+    REPO_ROOT / "Core",
     REPO_ROOT / "Application_Data",
     REPO_ROOT / "Data Generation",
     REPO_ROOT / "Multichain",
     REPO_ROOT / "Gibbs Sampling",
     REPO_ROOT / "Parameter Sampler",
-    REPO_ROOT / "BDR Metrics and Plot",
+    REPO_ROOT / "Metrics and Plots",
     REPO_ROOT / "Covariance Functions",
 ]:
     folder_str = str(folder)
     if folder_str not in sys.path:
         sys.path.insert(0, folder_str)
 
+from release_pipeline import finish_model, write_batch_reports
+from results_plot import generate_batch_comparisons
+from run_artifacts import application_run_name, application_batch_name
+from sampling_timing import sampling_time_summary
+from gp_numerics import GP_PRIOR_DRAW_METHOD
+
 from BDR_plot import (  # type: ignore[import]
-    plot_metrics_boxplot,
     plot_metrics_comparison_table,
 )
 from BDR_summaries import (  # type: ignore[import]
+    build_chain_metric_rows,
     model_label_for_run,
     write_layer_metric_boxplots,
     write_metrics_comparison_tables,
     write_run_summary_tables,
 )
+from BDR_result_plots import write_metric_boxplots
 from run_multichains import (  # type: ignore[import]
     CONFIG_FUNCTIONS,
     get_config_for,
     get_default_config,
     run_multichain_analysis,
 )
+import bdr_settings as settings
+from experiment_parallel import (
+    execution_metadata, failed_job, run_job_batch, seed_r_for_model,
+)
+from experiment_config import model_settings, runner_defaults, validate_experiment_settings
+
 from run_simulation import (  # type: ignore[import]
     GAMMA_RATE_G_AND_THETA_Y,
     GAMMA_RATE_THETA_Q,
@@ -95,8 +111,8 @@ from run_simulation import (  # type: ignore[import]
 # Each application dataset has a fixed kernel requested for the real-data run.
 # These names must match the covariance module options.
 APPLICATION_KERNELS = {
-    "elliptical_pde": "separable_matern32",
-    "onera": "separable_squared_exponential",
+    "elliptical_pde": "separable_matern32", "onera": "separable_squared_exponential",
+    **getattr(settings, "APPLICATION_KERNELS", {}),
 }
 
 # Real application data do not provide a known true W. The application runner
@@ -117,7 +133,7 @@ class ApplicationDataset:
 
 
 # Parse command-line options for application data selection, MCMC settings, outputs, and variants.
-def parse_args() -> argparse.Namespace:
+def parse_args(argv=None) -> argparse.Namespace:
     """Read command-line options for the application-data runner."""
     parser = argparse.ArgumentParser(
         description=(
@@ -129,21 +145,18 @@ def parse_args() -> argparse.Namespace:
         "--applications",
         nargs="+",
         choices=sorted(APPLICATION_KERNELS),
-        default=["elliptical_pde", "onera"],
         help="Application dataset(s) to run.",
     )
     parser.add_argument(
         "--elliptical-outputs",
         type=int,
         nargs="+",
-        default=[1],
         choices=[1, 2],
         help="Elliptical_PDE output pairs to run: X_1/Y_1 and/or X_2/Y_2.",
     )
     parser.add_argument(
         "--onera-targets",
         nargs="+",
-        default=["lift"],
         choices=["lift", "drag"],
         help="Onera M6 response column(s) to model.",
     )
@@ -153,28 +166,24 @@ def parse_args() -> argparse.Namespace:
         dest="posterior_dimensions",
         type=int,
         nargs="+",
-        default=[1],
         help="Posterior/model reduced dimension(s) D used by the BDR sampler.",
     )
     parser.add_argument(
         "--layers",
         type=int,
         nargs="+",
-        default=[1],
         choices=[1, 2, 3],
         help="Model depth(s) to run: 1, 2, and/or 3.",
     )
     parser.add_argument(
         "--variants",
         nargs="+",
-        default=list(APPLICATION_VARIANTS),
         choices=list(APPLICATION_VARIANTS),
         help="Model variants to run. Use 'full' for W-sampled BDR.",
     )
     parser.add_argument(
         "--variant-dimensions",
         nargs="+",
-        default=None,
         metavar="VARIANT=D[,D...]",
         help=(
             "Optional per-variant posterior dimensions, for example "
@@ -182,55 +191,73 @@ def parse_args() -> argparse.Namespace:
             "--posterior-dimensions."
         ),
     )
-    parser.add_argument("--n-chains", type=int, default=3, help="Number of MCMC chains.")
-    parser.add_argument("--n-iterations", type=int, default=6, help="MCMC iterations per chain.")
-    parser.add_argument("--burn-in", type=int, default=2, help="Burn-in iterations.")
-    parser.add_argument("--thin", type=int, default=3, help="Thinning interval.")
-    parser.add_argument("--seed", type=int, default=42, help="Random seed for splitting and initialization.")
+    parser.add_argument("--n-chains", type=int, help="Number of MCMC chains.")
+    parser.add_argument("--n-iterations", type=int, help="MCMC iterations per chain.")
+    parser.add_argument("--burn-in", type=int, help="Number of thinned samples to discard.")
+    parser.add_argument("--thin", type=int, help="Thinning interval.")
+    parser.add_argument(
+        "--use-tf-gradients", action=argparse.BooleanOptionalAction,
+        help="Request TensorFlow autodiff for full-model W gradients; default is NumPy analytical gradients.",
+    )
+    parser.add_argument(
+        "--predictive-seed", type=int, 
+        help="Seed for additional predictive draws (defaults to --seed).",
+    )
+    parser.add_argument("--seed", type=int, help="Random seed for splitting and initialization.")
+    parser.add_argument('--standardize-x',action=argparse.BooleanOptionalAction,
+                        help='Standardize each X column using training-set statistics.')
+    parser.add_argument('--standardize-y',action=argparse.BooleanOptionalAction,
+                        help='Standardize Y for fitting; report predictions in original Y units.')
     parser.add_argument(
         "--train-fraction",
         type=float,
-        default=0.8,
         help="Fraction of rows used for training. Default is 0.8.",
     )
     parser.add_argument(
         "--max-rows",
         type=int,
-        default=None,
         help="Optional row cap used before splitting; useful for quick smoke tests.",
     )
     parser.add_argument(
         "--mv-sampler",
         choices=["python", "rstiefel"],
-        default="python",
         help="Backend for posterior M and V updates in full W-sampled models.",
     )
     parser.add_argument(
         "--rstiefel-rscol",
         type=int,
-        default=None,
         help="Optional rscol argument passed to rstiefel::rmf.matrix.gibbs when --mv-sampler rstiefel.",
     )
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=SCRIPT_DIR / "application_outputs",
         help="Directory for all application outputs.",
     )
-    parser.add_argument("--no-plots", action="store_true", help="Skip diagnostic and metric plot generation.")
+    parser.add_argument("--no-plots", action="store_true", help="Skip parameter, timing, and prediction figures; metrics have separate controls.")
+    parser.add_argument("--metric-plots", action=argparse.BooleanOptionalAction,
+                        help="Save Metric_replicate boxplots independently of --no-plots.")
+    parser.add_argument("--metric-tables", action=argparse.BooleanOptionalAction,
+                        help="Save comparison PDFs, including one per chain; CSVs are always saved.")
     parser.add_argument("--no-save-samples", action="store_true", help="Do not save posterior samples pickle files.")
-    parser.add_argument(
-        "--parameter-diagnostics",
-        action="store_true",
-        help="Also attempt R/coda parameter diagnostics. Requires rpy2, R, and coda.",
-    )
     parser.add_argument(
         "--continue-on-error",
         action="store_true",
         help="Continue remaining runs if one application/model combination fails.",
     )
     parser.add_argument("--verbose", action="store_true", help="Print sampler progress.")
-    return parser.parse_args()
+    parser.add_argument("--plots", action="store_false", dest="no_plots", help="Enable plots.")
+    parser.add_argument("--save-samples", action="store_false", dest="no_save_samples", help="Save posterior samples.")
+    parser.add_argument("--parallel", action=argparse.BooleanOptionalAction,
+                        help="Run independent model combinations in separate worker processes.")
+    parser.add_argument("--max-workers", type=int, help="Maximum simultaneous model processes.")
+    parser.add_argument("--threads-per-worker", type=int, help="Numerical-library threads per parallel worker.")
+    parser.set_defaults(**runner_defaults(application=True))
+    args = parser.parse_args(argv)
+    supplied = sys.argv[1:] if argv is None else argv
+    option_names = {item.split("=", 1)[0] for item in supplied}
+    if option_names & {"--posterior-dimensions", "--dimensions", "--variants"} and "--variant-dimensions" not in option_names:
+        args.variant_dimensions = None
+    return args
 
 
 def parse_variant_dimensions(values: Optional[List[str]]) -> Dict[str, List[int]]:
@@ -319,7 +346,7 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--burn-in must be non-negative and smaller than --n-iterations.")
     if args.thin < 1:
         raise ValueError("--thin must be at least 1.")
-    if (args.n_iterations - args.burn_in) // args.thin < 1:
+    if (args.n_iterations // args.thin) - args.burn_in < 1:
         raise ValueError("--n-iterations, --burn-in, and --thin must leave at least one saved sample.")
     if any(D < 1 for D in args.posterior_dimensions):
         raise ValueError("--posterior-dimensions values must be positive integers.")
@@ -341,7 +368,7 @@ def validate_args(args: argparse.Namespace) -> None:
 # Load one Elliptical_PDE X_k/Y_k pair from NumPy files.
 def load_elliptical_pde(output_id: int) -> ApplicationDataset:
     """Load Elliptical_PDE X_k/Y_k arrays for one requested output id."""
-    base_dir = SCRIPT_DIR / "Elliptical_PDE"
+    base_dir = REPO_ROOT / "Application_Data" / "Elliptical_PDE"
     x_path = base_dir / f"X_{output_id}.npy"
     y_path = base_dir / f"Y_{output_id}.npy"
     X = np.asarray(np.load(x_path), dtype=float)
@@ -361,7 +388,7 @@ def load_elliptical_pde(output_id: int) -> ApplicationDataset:
 # Load Onera M6 CSV, using x_* columns as inputs and one scalar target.
 def load_onera(target: str) -> ApplicationDataset:
     """Load the Onera M6 CSV for one target column, either lift or drag."""
-    csv_path = SCRIPT_DIR / "Onera M6" / "onera_m6.csv"
+    csv_path = REPO_ROOT / "Application_Data" / "Onera M6" / "onera_m6.csv"
     with csv_path.open("r", newline="", encoding="utf-8") as f:
         reader = csv.DictReader(f)
         rows = list(reader)
@@ -468,9 +495,9 @@ def data_summary(dataset: ApplicationDataset, split: Mapping[str, Any]) -> Dict[
 
 
 # Return scalar theta for D=1 and length-D vectors for separable D>1 kernels.
-def application_theta_init(posterior_D: int) -> Any:
+def application_theta_init(posterior_D: int, kernel_type=None) -> Any:
     """Return the theta initial value expected by the selected sampler."""
-    return theta_init_for_dimension(posterior_D)
+    return theta_init_for_dimension(posterior_D,kernel_type)
 
 
 # Assemble keyword arguments sent into run_multichain_analysis for application data.
@@ -500,6 +527,14 @@ def build_application_config(
         "n_iterations": args.n_iterations,
         "burn_in": args.burn_in,
         "thin": args.thin,
+        "lambda_sampler": args.lambda_sampler,
+        "sample_predictive_responses": args.sample_predictive_responses,
+        "standardize_x":args.standardize_x,"standardize_y":args.standardize_y,
+        "predictive_seed": args.seed if args.predictive_seed is None else args.predictive_seed,
+        "marginal_predictive": args.marginal_predictive,
+        "marginal_predictive_pool_chains": args.marginal_predictive_pool_chains,
+        "marginal_predictive_dpi": args.marginal_predictive_dpi,
+        "marginal_predictive_save_plots": not args.no_plots,
         "kernel_type": kernel_type,
         "use_mle_all": False,
         "use_mle_tau2": False,
@@ -507,7 +542,7 @@ def build_application_config(
         "use_mle_theta": False,
         "use_mle_g_y": False,
         "use_mle_theta_y": False,
-        "use_tf_gradients": False,
+        "use_tf_gradients": args.use_tf_gradients,
         "alpha1_tau2": TAU2_ALPHA1,
         "alpha2_tau2": TAU2_ALPHA2,
         "beta1_g": GAMMA_SHAPE,
@@ -527,14 +562,17 @@ def build_application_config(
         "g_y_init": G_INIT,
         "g_q_init": G_INIT,
         "g_r_init": G_INIT,
-        "theta_y_init": application_theta_init(posterior_D),
+        "theta_y_init": application_theta_init(posterior_D,kernel_type),
         "theta_q_init": application_theta_init(posterior_D),
         "theta_r_init": application_theta_init(posterior_D),
         "output_dir": str(output_dir),
         "save_samples": not args.no_save_samples,
+        "save_metric_plots": False,  # Metric figures are exported by the runner separately.
         "compute_parameter_diagnostics": args.parameter_diagnostics,
         "verbose": args.verbose,
     }
+
+    common.update(model_settings(posterior_D, full=variant == "full", initial_values=init_values,kernel_type=kernel_type))
 
     if variant != "full":
         config = {
@@ -549,6 +587,7 @@ def build_application_config(
             # runner creates variant diagnostics after sampling.
             "save_plots": False,
         }
+        config.update(model_settings(posterior_D, full=False, initial_values=init_values,kernel_type=kernel_type))
         if variant == "No_W_Selective":
             config["column_indices"] = np.arange(posterior_D)
         return config
@@ -580,11 +619,10 @@ def run_name_for(
     posterior_D: int,
     layer: int,
     variant: str,
+    sample_size: Optional[int] = None,
 ) -> str:
     """Create stable output folder names for application runs."""
-    safe_target = target.replace("/", "_").replace(" ", "_")
-    variant_part = "" if variant == "full" else f"_{variant}"
-    return f"{application}_{safe_target}_postD{posterior_D}_L{layer}{variant_part}"
+    return application_run_name(application, target, posterior_D, layer, variant, sample_size)
 
 
 # Extract a metric mean while accepting full-model and variant metric key styles.
@@ -612,12 +650,15 @@ def summarize_application_results(
 ) -> Dict[str, Any]:
     """Build the per-run summary saved as results_summary.json."""
     return {
+        "run_id": run_dir.name, "run_mode": "application",
         **data_summary(dataset, split),
         "posterior_D": posterior_D,
         "D": posterior_D,
         "layer": layer,
         "variant": variant,
         "mv_sampler": config.get("mv_sampler", "python"),
+        "use_tf_gradients": config.get("use_tf_gradients", False),
+        "lambda_sampler": results.get("lambda_sampler", config.get("lambda_sampler", "slice_laplace")),
         "rstiefel_rscol": config.get("rstiefel_rscol"),
         "seed": seed,
         "train_fraction": train_fraction,
@@ -642,10 +683,16 @@ def summarize_application_results(
             "tau2": TAU2_INIT,
             "g": G_INIT,
             "theta": THETA_INIT,
+            **{key: value for key, value in config.items()
+               if key.startswith(("tau2_", "g_", "theta_")) and key.endswith("_init")},
         },
         "metrics_summary": results.get("metrics_summary", {}),
+        "chains_metrics_summary": results.get("chains_metrics_summary", []),
+        "normal_predictive_summary": results.get("normal_predictive_summary", {}),
+        "marginal_predictive_summary": results.get("marginal_predictive_summary", {}),
         "convergence": results.get("convergence", {}),
         "computation_times": results.get("computation_times", []),
+        **sampling_time_summary(results),
         "parameter_diagnostics_error": results.get("parameter_diagnostics_error"),
         "output_dir": str(run_dir),
     }
@@ -663,12 +710,16 @@ def aggregate_row(summary: Mapping[str, Any], status: str, error: str = "") -> D
         "layer": summary.get("layer"),
         "variant": summary.get("variant", "full"),
         "mv_sampler": summary.get("mv_sampler", "python"),
+        "lambda_sampler": summary.get("lambda_sampler", "slice_laplace"),
         "rstiefel_rscol": summary.get("rstiefel_rscol"),
         "status": status,
         "n_used": summary.get("n_used"),
         "n_train": summary.get("n_train"),
         "n_test": summary.get("n_test"),
         "p": summary.get("p"),
+        "tc_minutes": summary.get("tc_minutes"),
+        "tc_minutes_per_chain": summary.get("tc_minutes_per_chain"),
+        "chain_metric_rows": summary.get("chain_metric_rows", []),
         "rmspe_mean": metric_mean(metrics, "rmspe"),
         "nsme_mean": metric_mean(metrics, "nsme"),
         "crps_mean": metric_mean(metrics, "crps"),
@@ -679,6 +730,7 @@ def aggregate_row(summary: Mapping[str, Any], status: str, error: str = "") -> D
         "alci_mean": metric_mean(metrics, "alci"),
         "total_seconds": float(np.sum(summary.get("computation_times", []))),
         "output_dir": summary.get("output_dir"),
+        "report_rows": summary.get("report_rows", {}),
         "error": error,
     }
 
@@ -694,12 +746,14 @@ def write_application_csv(path: Path, rows: Iterable[Mapping[str, Any]]) -> None
         "layer",
         "variant",
         "mv_sampler",
+        "lambda_sampler",
         "rstiefel_rscol",
         "status",
         "n_used",
         "n_train",
         "n_test",
         "p",
+        "tc_minutes",
         "rmspe_mean",
         "nsme_mean",
         "crps_mean",
@@ -729,6 +783,7 @@ def run_one(
     variant: str,
 ) -> Dict[str, Any]:
     """Run one application/target/posterior-D/layer/variant combination end to end."""
+    model_started = time.perf_counter()
     split = train_test_split(
         dataset.X,
         dataset.y,
@@ -740,11 +795,16 @@ def run_one(
     if posterior_D > p:
         raise ValueError(f"posterior_D={posterior_D} cannot exceed input dimension p={p}.")
 
-    run_name = run_name_for(dataset.application, dataset.target, posterior_D, layer, variant)
+    # Existing queued workers lack this marker and retain their original paths.
+    sample_size = split['n_used']
+    run_name = run_name_for(dataset.application, dataset.target, posterior_D, layer, variant, sample_size)
     run_dir = args.output_dir / run_name
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    init_values = build_initial_values(posterior_D=posterior_D, p=p, seed=args.seed)
+    init_values = build_initial_values(
+        posterior_D=posterior_D, p=p, seed=args.seed, n_train=int(split["n_train"]), layer=layer,
+        run_mode="application", variant=variant,
+    )
     config = build_application_config(
         args,
         posterior_D=posterior_D,
@@ -758,6 +818,12 @@ def run_one(
     )
     config_log = {
         **config,
+        "execution": execution_metadata(args),
+        "settings_file": settings.__file__,
+        "metric_plots": args.metric_plots, "metric_tables": args.metric_tables,
+        "gp_numerical_jitter": float(getattr(settings, 'GP_NUMERICAL_JITTER', 1e-8)),
+        "gp_prior_draw_method": GP_PRIOR_DRAW_METHOD,
+        "run_id": run_name, "run_mode": "application",
         "seed": args.seed,
         "application": dataset.application,
         "target": dataset.target,
@@ -765,16 +831,13 @@ def run_one(
         "posterior_D": posterior_D,
         "train_fraction": args.train_fraction,
         "max_rows": args.max_rows,
+        "n_total": split['n_total'], "n_used": split['n_used'],
+        "n_train": split['n_train'], "n_test": split['n_test'],
         "row_indices_used": split["row_indices_used"],
-        "initialization": (
-            "F_ij iid N(0,1); SVD F = M_full L V^T; "
-            "M_init=M_full[:,:D], Lambda_init=diag(L), V_init=V; "
-            "W_init~ML(M_init Lambda_init V_init^T), "
-            "prior_M~ML(M_init), prior_V~ML(V_init)"
-        ),
+        "initialization": settings.initialization_description(run_mode="application",data_dim=None,
+            D=posterior_D,layer=layer,variant=variant),
     }
     write_json(run_dir / "config_used.json", config_log)
-    save_initial_values_and_priors(config, run_dir, init_values)
 
     print(f"\nRunning {run_name}")
     print(
@@ -785,7 +848,11 @@ def run_one(
     print(f"  posterior_D={posterior_D}, layer={layer}, variant={variant}")
     print(f"  chains={args.n_chains}, iterations={args.n_iterations}, thin={args.thin}")
     print(f"  M/V sampler: {args.mv_sampler}" + (f" (rscol={args.rstiefel_rscol})" if args.rstiefel_rscol else ""))
+    print(f"  Lambda sampler: {args.lambda_sampler if variant == 'full' else 'not applicable'}")
+    if variant == "full":
+        print(f"  W gradient request: {'TensorFlow' if args.use_tf_gradients else 'NumPy analytical'}")
 
+    seed_r_for_model(args, full=variant == "full")
     results = run_multichain_analysis(
         Y_train=split["y_train"],
         X_train=split["X_train"],
@@ -793,6 +860,8 @@ def run_one(
         X_test=split["X_test"],
         **config,
     )
+
+    finish_model(results, split, config_log, run_dir, args=args, model_started=model_started)
 
     summary = summarize_application_results(
         results,
@@ -806,91 +875,130 @@ def run_one(
         run_dir=run_dir,
         config=config,
     )
-    summary["summary_tables"] = write_run_summary_tables(
-        results,
-        run_dir,
-        config,
-        n_train=int(split["n_train"]),
-        p=int(split["X_train"].shape[1]),
-        layer=layer,
-        variant=variant,
-        write_pdf=not args.no_plots,
-    )
+    summary["execution"] = execution_metadata(args)
+    summary['data_standardization']=results.get('data_standardization',{})
+    summary.update(results['runtime_summary'])
+    summary['report_rows'] = results['report_rows']
+    summary['reports'] = results['report_folders']
     write_json(run_dir / "results_summary.json", summary)
-
-    if not args.no_plots:
-        if variant != "full":
-            create_runner_diagnostics(results, split["y_test"], run_dir)
-        plot_metrics_boxplot(results["chains_metrics"], save_path=str(run_dir / "metrics_boxplot.pdf"))
-        plot_metrics_comparison_table(
-            results["metrics_summary"],
-            save_path=str(run_dir / "metrics_summary_table.pdf"),
-            title=f"Performance Metrics Summary: {model_label_for_run(summary)}",
-        )
 
     return summary
 
 
-# Command-line entry point that loops over requested application targets, dimensions, layers, and variants.
-def main() -> int:
-    """CLI entry point."""
-    args = parse_args()
-    validate_args(args)
-    args.output_dir = args.output_dir.resolve()
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-
-    datasets = load_application_datasets(args)
-    rows: List[Dict[str, Any]] = []
-    selected_variant_dimensions = variant_dimension_pairs(args)
-
-    for dataset in datasets:
-        for variant, posterior_D in selected_variant_dimensions:
+# Expand application/target selections without sending model arrays between workers.
+def build_jobs(args):
+    targets = []
+    # Names use the actual number of application observations after the cap.
+    # Reading the source arrays here does not split data or run any sampler.
+    for dataset in load_application_datasets(args):
+        n_total = int(dataset.X.shape[0])
+        n_used = min(n_total, args.max_rows) if args.max_rows is not None else n_total
+        n_train = min(max(int(np.floor(args.train_fraction*n_used)), 1), n_used-1)
+        targets.append((dataset.application, dataset.target, dataset.kernel_type,
+                        n_total, n_used, n_train, int(dataset.X.shape[1]), dataset.source_path))
+    jobs = []
+    for application, target, kernel, n_total, n_used, n_train, p, source_path in targets:
+        for variant, posterior_D in variant_dimension_pairs(args):
             for layer in args.layers:
-                partial_summary = {
-                    "application": dataset.application,
-                    "target": dataset.target,
-                    "kernel_type": dataset.kernel_type,
-                    "posterior_D": posterior_D,
-                    "D": posterior_D,
-                    "layer": layer,
-                    "variant": variant,
-                    "mv_sampler": args.mv_sampler,
-                    "rstiefel_rscol": args.rstiefel_rscol,
-                    "output_dir": str(
-                        args.output_dir / run_name_for(dataset.application, dataset.target, posterior_D, layer, variant)
-                    ),
-                    "computation_times": [],
-                    "metrics_summary": {},
-                }
-                try:
-                    summary = run_one(
-                        args,
-                        dataset=dataset,
-                        posterior_D=posterior_D,
-                        layer=layer,
-                        variant=variant,
-                    )
-                    rows.append(aggregate_row(summary, status="ok"))
-                except Exception as exc:
-                    error = "".join(traceback.format_exception_only(type(exc), exc)).strip()
-                    rows.append(aggregate_row(partial_summary, status="failed", error=error))
-                    error_dir = Path(partial_summary["output_dir"])
-                    write_json(error_dir / "error.json", {"error": error, "traceback": traceback.format_exc()})
-                    print(
-                        (
-                            f"\nFailed application={dataset.application}, target={dataset.target}, "
-                            f"posterior_D={posterior_D}, layer={layer}, variant={variant}: {error}"
-                        ),
-                        file=sys.stderr,
-                    )
-                    if not args.continue_on_error:
-                        write_application_csv(args.output_dir / "application_summary.csv", rows)
-                        raise
+                sample_size = n_used if getattr(args, 'include_application_sample_size', False) else None
+                directory = args.output_dir / run_name_for(application, target, posterior_D, layer, variant, sample_size)
+                jobs.append({
+                    "index": len(jobs), "mode": "application", "output_dir": str(directory),
+                    "selection": {"application": application, "target": target,
+                                  "posterior_D": posterior_D, "layer": layer, "variant": variant},
+                    "partial_summary": {
+                        "application": application, "target": target,
+                        "kernel_type": kernel,
+                        "n_total": n_total, "n_used": n_used, "n_train": n_train,
+                        "n_test": n_used-n_train, "p": p, "source_path": source_path,
+                        "posterior_D": posterior_D, "D": posterior_D, "layer": layer, "variant": variant,
+                        "mv_sampler": args.mv_sampler, "lambda_sampler": args.lambda_sampler,
+                        "rstiefel_rscol": args.rstiefel_rscol, "output_dir": str(directory),
+                        "computation_times": [], "metrics_summary": {},
+                    },
+                })
+    return jobs
 
-    write_application_csv(args.output_dir / "application_summary.csv", rows)
-    write_metrics_comparison_tables(rows, args.output_dir, write_pdf=not args.no_plots)
-    write_layer_metric_boxplots(rows, args.output_dir, write_plots=not args.no_plots)
-    print(f"\nApplication summary written to: {args.output_dir / 'application_summary.csv'}")
+
+def prepare_output_directory(args):
+    """Give default-root application launches the simulation run layout."""
+    output = args.output_dir.resolve()
+    # Only new launches receive this marker. Old, already-submitted workers
+    # continue to use their legacy model directory names.
+    args.include_application_sample_size = True
+    if output != Path(settings.APPLICATION_OUTPUT_DIR).resolve():
+        output.mkdir(parents=True, exist_ok=True)
+        return output
+    fields = ('train_fraction', 'max_rows', 'n_iterations', 'burn_in', 'thin',
+              'n_chains', 'seed', 'mv_sampler', 'lambda_sampler',
+              'standardize_x', 'standardize_y')
+    configurations = []
+    for job in build_jobs(args):
+        summary = job['partial_summary']
+        configurations.append({
+            **{key: getattr(args, key) for key in fields}, **job['selection'],
+            **{key: summary[key] for key in ('n_total', 'n_used', 'n_train', 'n_test', 'p', 'source_path')},
+            'sample_size': summary['n_used'], 'kernel_type': summary['kernel_type'],
+            'eps_hmc': settings.HMC_STEP_SIZE, 'T_step_hmc': settings.HMC_STEPS,
+        })
+    group = output/application_batch_name(configurations)
+    stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    attempt = 1
+    while True:
+        directory = group/'runs'/(stamp if attempt == 1 else f'{stamp}_run{attempt}')
+        try:
+            directory.mkdir(parents=True, exist_ok=False)
+            break
+        except FileExistsError:
+            attempt += 1
+    write_json(directory/'batch_specification.json', {
+        'run_mode': 'application', 'group_directory': str(group),
+        'batch_directory': str(directory), 'models': configurations,
+        'settings_file': str(Path(settings.__file__).resolve()),
+    })
+    print(f'Application output folder: {directory}', flush=True)
+    return directory
+
+
+def run_job(args, job):
+    """Load the selected existing data and execute one complete model."""
+    try:
+        selection = dict(job["selection"])
+        application = selection.pop("application")
+        target = selection.pop("target")
+        dataset = (load_elliptical_pde(int(target.split("_")[-1]))
+                   if application == "elliptical_pde" else load_onera(target))
+        summary = run_one(args, dataset=dataset, **selection)
+        return {"status": "ok", "summary": summary}
+    except Exception as exc:
+        error = "".join(traceback.format_exception_only(type(exc), exc)).strip()
+        print(f"Failed {Path(job['output_dir']).name}: {error}", file=sys.stderr, flush=True)
+        return failed_job(job, error, traceback.format_exc())
+
+
+def main() -> int:
+    """Run selected application models sequentially or in separate processes."""
+    args = parse_args()
+    validate_experiment_settings(args)
+    validate_args(args)
+    args.output_dir = prepare_output_directory(args)
+    rows = {}
+    csv_path = args.output_dir / "application_summary.csv"
+
+    def collect(job, outcome):
+        summary = outcome.get("summary", job["partial_summary"])
+        rows[job["index"]] = aggregate_row(summary, status=outcome["status"], error=outcome.get("error", ""))
+        write_application_csv(csv_path, [rows[index] for index in sorted(rows)])
+
+    jobs = build_jobs(args)
+    run_job_batch(args, jobs, run_job, collect)
+    ordered_rows = [rows[index] for index in sorted(rows)]
+    write_application_csv(csv_path, ordered_rows)
+    write_batch_reports(ordered_rows, args.output_dir, write_pdf=args.metric_tables)
+    comparisons = generate_batch_comparisons(jobs, ordered_rows)
+    if comparisons:
+        write_json(args.output_dir / "results_plot.json", comparisons)
+    print(f"\nApplication summary written to: {csv_path}")
     return 0
 
 

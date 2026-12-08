@@ -17,6 +17,7 @@ All variants support:
 import numpy as np
 import pandas as pd
 import time
+from sampling_results import complete_chain, sampling_result
 import warnings
 from typing import Dict, List, Tuple, Optional, Union
 import sys
@@ -24,7 +25,7 @@ from pathlib import Path
 
 # Add parent directories to path for imports
 base_dir = Path(__file__).parent.parent
-for folder in ["Gibbs Sampling", "Parameter Sampler", "BDR Metrics and Plot"]:
+for folder in ["Gibbs Sampling", "Parameter Sampler", "Metrics and Plots"]:
     folder_path = str(base_dir / folder)
     if folder_path not in sys.path:
         sys.path.insert(0, folder_path)
@@ -34,7 +35,11 @@ from gibbs_sampler_layers_L2_variants import (  # type: ignore[import]
     GibbsSampler2Layer_No_W,
     GibbsSampler2Layer_No_W_Selective
 )
+from data_standardization import restore_predictive_moments
+from fixed_w_metrics import compute_fixed_w_metrics, compute_selected_input_metrics
+from bic_parameters import bic_parameter_count
 from BDR_metrics import (  # type: ignore[import]
+    gp_predictive_from_covariances,
     compute_RMSPE, compute_NSME, compute_CRPS, compute_score, 
     compute_BIC, compute_MLPPD, compute_CP, compute_ALCI,
     compute_all_metrics_summary, compute_iteration_metrics,
@@ -96,22 +101,17 @@ def predict_gp_variant_2layer_W_Known(X_new: np.ndarray, X_train: np.ndarray, Y_
     # For now, we'll use a simplified approach: predict Y from Q_train
     
     # Compute covariance matrices using Q_train
-    K_train = kernel.compute_covariance(Q_train, Q_train)
+    K_train = kernel.compute_sigma(Q_train)
     # For new predictions, we'd need Q_new, but for now use Q_train mean
     Q_train_mean = np.mean(Q_train, axis=0) if Q_train.ndim > 1 else np.mean(Q_train)
     Q_new = np.tile(Q_train_mean, (len(X_new), 1)) if Q_train.ndim > 1 else np.full(len(X_new), Q_train_mean)
-    K_new_train = kernel.compute_covariance(Q_new, Q_train)
-    K_new = kernel.compute_covariance(Q_new, Q_new)
+    K_new_train = kernel.tau2 * kernel.compute_covariance(Q_new, Q_train)
+    K_new = kernel.compute_sigma(Q_new)
     
-    # Predictive mean and variance
-    try:
-        K_train_inv = np.linalg.inv(K_train)
-        pred_mean = K_new_train @ K_train_inv @ Y_train
-        pred_cov = K_new - K_new_train @ K_train_inv @ K_new_train.T
-        pred_var = np.diag(pred_cov)
-    except:
-        pred_mean = np.zeros(len(X_new))
-        pred_var = np.ones(len(X_new))
+    # Condition on the observation covariance with a stable Cholesky solve.
+    pred_mean, pred_var = gp_predictive_from_covariances(
+        K_train, K_new_train, K_new, Y_train
+    )
     
     return pred_mean, pred_var
 
@@ -147,22 +147,17 @@ def predict_gp_variant_2layer_No_W(X_new: np.ndarray, X_train: np.ndarray, Y_tra
         kernel = get_kernel_instance(kernel_type, theta_y, g_y, tau2_y, D)
     
     # Compute covariance matrices using Q_train
-    K_train = kernel.compute_covariance(Q_train, Q_train)
+    K_train = kernel.compute_sigma(Q_train)
     # For new predictions, use Q_train mean
     Q_train_mean = np.mean(Q_train, axis=0) if Q_train.ndim > 1 else np.mean(Q_train)
     Q_new = np.tile(Q_train_mean, (len(X_new), 1)) if Q_train.ndim > 1 else np.full(len(X_new), Q_train_mean)
-    K_new_train = kernel.compute_covariance(Q_new, Q_train)
-    K_new = kernel.compute_covariance(Q_new, Q_new)
+    K_new_train = kernel.tau2 * kernel.compute_covariance(Q_new, Q_train)
+    K_new = kernel.compute_sigma(Q_new)
     
-    # Predictive mean and variance
-    try:
-        K_train_inv = np.linalg.inv(K_train)
-        pred_mean = K_new_train @ K_train_inv @ Y_train
-        pred_cov = K_new - K_new_train @ K_train_inv @ K_new_train.T
-        pred_var = np.diag(pred_cov)
-    except:
-        pred_mean = np.zeros(len(X_new))
-        pred_var = np.ones(len(X_new))
+    # Condition on the observation covariance with a stable Cholesky solve.
+    pred_mean, pred_var = gp_predictive_from_covariances(
+        K_train, K_new_train, K_new, Y_train
+    )
     
     return pred_mean, pred_var
 
@@ -198,22 +193,17 @@ def predict_gp_variant_2layer_No_W_Selective(X_new: np.ndarray, X_train: np.ndar
         kernel = get_kernel_instance(kernel_type, theta_y, g_y, tau2_y, D)
     
     # Compute covariance matrices using Q_train
-    K_train = kernel.compute_covariance(Q_train, Q_train)
+    K_train = kernel.compute_sigma(Q_train)
     # For new predictions, use Q_train mean
     Q_train_mean = np.mean(Q_train, axis=0) if Q_train.ndim > 1 else np.mean(Q_train)
     Q_new = np.tile(Q_train_mean, (len(X_new), 1)) if Q_train.ndim > 1 else np.full(len(X_new), Q_train_mean)
-    K_new_train = kernel.compute_covariance(Q_new, Q_train)
-    K_new = kernel.compute_covariance(Q_new, Q_new)
+    K_new_train = kernel.tau2 * kernel.compute_covariance(Q_new, Q_train)
+    K_new = kernel.compute_sigma(Q_new)
     
-    # Predictive mean and variance
-    try:
-        K_train_inv = np.linalg.inv(K_train)
-        pred_mean = K_new_train @ K_train_inv @ Y_train
-        pred_cov = K_new - K_new_train @ K_train_inv @ K_new_train.T
-        pred_var = np.diag(pred_cov)
-    except:
-        pred_mean = np.zeros(len(X_new))
-        pred_var = np.ones(len(X_new))
+    # Condition on the observation covariance with a stable Cholesky solve.
+    pred_mean, pred_var = gp_predictive_from_covariances(
+        K_train, K_new_train, K_new, Y_train
+    )
     
     return pred_mean, pred_var
 
@@ -229,7 +219,8 @@ def compute_loglikelihood_variant_2layer(samples: Dict, X_train: np.ndarray, Y_t
     """
     Compute log-likelihood for Layer 2 variant models.
     
-    For 2-layer: BIC = loglik_y + loglik_q - 0.5 * k * log(n)
+    Returns log p(Y|Q) + sum_j log p(Q_j|Z), before the BIC penalty.
+    The BIC caller supplies one posterior draw at a time.
     
     Args:
         samples: Dictionary with tau2_y, g_y, theta_y, Q samples
@@ -258,37 +249,31 @@ def compute_loglikelihood_variant_2layer(samples: Dict, X_train: np.ndarray, Y_t
         if Q.ndim == 1:
             Q = Q.reshape(-1, 1)
     
-    # Determine D and Z
+    # One latent-column log density per output, using the fitted GP kernels.
+    from multichain_sampler_Dgeneral import compute_loglikelihood_layer_Dgeneral
+    D=Q.shape[1]
     if variant == 'W_Known':
-        D = W_fixed.shape[1]
-        Z = X_train @ W_fixed
+        Z=X_train @ W_fixed
     elif variant == 'No_W':
-        D = X_train.shape[1]
-        Z = X_train
-    else:  # No_W_Selective
-        D = len(column_indices) if column_indices is not None else X_train.shape[1]
-        Z = X_train[:, column_indices] if column_indices is not None else X_train
-    
-    # Create kernel instances
-    if D == 1:
-        from parameter_sampler_D1 import get_kernel_instance
-        kernel_y = get_kernel_instance(kernel_type, theta_y, g_y, tau2_y, D)
-        kernel_q = get_kernel_instance(kernel_type, theta_q, 0.0, 1.0, D)  # g_q=0, tau2_q=1.0
+        Z=X_train
     else:
-        from parameter_sampler_Dgeneral import get_kernel_instance
-        kernel_y = get_kernel_instance(kernel_type, theta_y, g_y, tau2_y, D)
-        kernel_q = get_kernel_instance(kernel_type, theta_q, 0.0, 1.0, D)  # g_q=0, tau2_q=1.0
-    
-    # Compute log-likelihoods
+        columns=np.arange(D) if column_indices is None else column_indices
+        Z=X_train[:,columns]
+
+    def latent_parameter(key,default):
+        if key not in samples:
+            return default
+        values=np.asarray(samples[key],dtype=float)
+        return np.mean(values,axis=0) if values.ndim>0 else float(values)
+
     try:
-        # Y layer: Y | Q
-        loglik_y = kernel_y.log_likelihood(Y_train, Q)
-        
-        # Q layer: Q | Z
-        loglik_q = kernel_q.log_likelihood(Q.flatten() if Q.ndim > 1 else Q, Z)
-        
-        return loglik_y + loglik_q  # Sum for 2-layer BIC
-    except:
+        loglik_y=compute_loglikelihood_layer_Dgeneral(
+            Q,Y_train,theta_y,g_y,tau2_y,D,kernel_type=kernel_type)
+        loglik_q=compute_loglikelihood_layer_Dgeneral(
+            Z,Q,theta_q,latent_parameter('g_q',0.),latent_parameter('tau2_q',1.),
+            D,kernel_type=kernel_type)
+        return loglik_y+loglik_q
+    except (np.linalg.LinAlgError,FloatingPointError):
         return -np.inf
 
 
@@ -302,7 +287,8 @@ def Bayesian_Metrics_with_quantiles_variant_2layer(samples: Dict, X_train: np.nd
                                                    W_fixed: Optional[np.ndarray] = None,
                                                    column_indices: Optional[np.ndarray] = None,
                                                    kernel_type: str = 'isotropic_squared_exponential',
-                                                   quantiles: List[float] = [0.025, 0.975]) -> Dict:
+                                                   quantiles: List[float] = [0.025, 0.975],
+                                                   response_mean: float = 0., response_scale: float = 1.) -> Dict:
     """
     Compute Bayesian metrics for Layer 2 variants.
     
@@ -321,6 +307,15 @@ def Bayesian_Metrics_with_quantiles_variant_2layer(samples: Dict, X_train: np.nd
     Returns:
         Dictionary with all metrics
     """
+    if variant == 'W_Known':
+        return compute_fixed_w_metrics(
+            samples, X_train, Y_train, X_test, Y_test, W_fixed, 2,
+            kernel_type, quantiles, response_mean, response_scale)
+    if variant == 'No_W_Selective':
+        return compute_selected_input_metrics(
+            samples, X_train, Y_train, X_test, Y_test, column_indices, 2,
+            kernel_type, quantiles, response_mean, response_scale)
+
     tau2_y_samples = _sample_array(samples, 'tau2_y', 'tau2')
     n_samples = len(tau2_y_samples)
     n_test = len(Y_test)
@@ -342,25 +337,15 @@ def Bayesian_Metrics_with_quantiles_variant_2layer(samples: Dict, X_train: np.nd
         if Q_i.ndim == 1:
             Q_i = Q_i.reshape(-1, 1)
         
-        if variant == 'W_Known':
-            pred_mean, pred_var = predict_gp_variant_2layer_W_Known(
-                X_test, X_train, Y_train,
-                W_fixed, Q_i,
-                theta_y, g_y, tau2_y, kernel_type
-            )
-        elif variant == 'No_W':
-            pred_mean, pred_var = predict_gp_variant_2layer_No_W(
-                X_test, X_train, Y_train,
-                Q_i,
-                theta_y, g_y, tau2_y, kernel_type
-            )
-        else:  # No_W_Selective
-            pred_mean, pred_var = predict_gp_variant_2layer_No_W_Selective(
-                X_test, X_train, Y_train,
-                Q_i,
-                theta_y, g_y, tau2_y, kernel_type
-            )
+        # Fixed/selected-input variants use the shared pipeline above.
+        pred_mean, pred_var = predict_gp_variant_2layer_No_W(
+            X_test, X_train, Y_train,
+            Q_i,
+            theta_y, g_y, tau2_y, kernel_type
+        )
         
+        if response_mean!=0. or response_scale!=1.:
+            pred_mean,pred_var=restore_predictive_moments(pred_mean,pred_var,response_mean,response_scale)
         pred_means[i] = pred_mean
         pred_vars[i] = pred_var
         
@@ -378,11 +363,17 @@ def Bayesian_Metrics_with_quantiles_variant_2layer(samples: Dict, X_train: np.nd
             'theta_q': theta_q_arr if theta_q_arr.ndim == 1 and theta_q_arr.size == 1 else theta_q_arr[np.newaxis, :],
             'Q': samples['Q'][i][np.newaxis, ...]
         }
+        # Preserve this posterior draw's latent GP variances and nuggets.
+        for key in ('g_q', 'tau2_q'):
+            if key in samples:
+                sample_i[key]=np.asarray(samples[key][i])[np.newaxis,...]
         loglik_i = compute_loglikelihood_variant_2layer(
             sample_i, X_train, Y_train, variant, W_fixed, column_indices, kernel_type
         )
-        k = 4  # tau2_y, g_y, theta_y, theta_q
+        # Q_i is (n_train,D), including the actual input D for No_W.
+        k = bic_parameter_count(X_train.shape[1],Q_i.shape[1],2,kernel_type,sample_W=False)
         n = len(Y_train)
+        loglik_i -= n*np.log(response_scale)  # Density in original Y units.
         bic_samples[i] = -2 * loglik_i + k * np.log(n)
     
     # Posterior averages
@@ -486,7 +477,8 @@ class MultiChainSampler_L2_Variants:
                  g_y_init: float = 0.00009,
                  g_q_init: Union[float, np.ndarray] = 0.00009,
                  theta_y_init: Union[float, np.ndarray] = 1.0,
-                 theta_q_init: Union[float, np.ndarray] = 1.0):
+                 theta_q_init: Union[float, np.ndarray] = 1.0,
+                 Q_init: Optional[np.ndarray] = None):
         """
         Initialize multi-chain sampler for Layer 2 variants.
         
@@ -550,11 +542,13 @@ class MultiChainSampler_L2_Variants:
         self.g_q_init = g_q_init
         self.theta_y_init = theta_y_init
         self.theta_q_init = theta_q_init
+        self.Q_init = Q_init
         
         # Storage
         self.chains_samples = []
         self.chains_metrics = []
         self.computation_times = []
+        self.chains_timing = []
     
     def run_chains(self, Y_train: np.ndarray, X_train: np.ndarray,
                    Y_test: np.ndarray, X_test: np.ndarray,
@@ -575,14 +569,15 @@ class MultiChainSampler_L2_Variants:
         self.chains_samples = []
         self.chains_metrics = []
         self.computation_times = []
-        
+        self.chains_timing = []
+
         for chain_idx in range(self.n_chains):
             if verbose:
                 print(f"\n{'='*70}")
                 print(f"Chain {chain_idx + 1}/{self.n_chains} - Variant: {self.variant} (Layer 2)")
                 print(f"{'='*70}")
             
-            start_time = time.time()
+            start_time = time.perf_counter()
             
             # Create sampler based on variant
             if self.variant == 'W_Known':
@@ -609,7 +604,8 @@ class MultiChainSampler_L2_Variants:
                     g_y_init=self.g_y_init,
                     g_q_init=self.g_q_init,
                     theta_y_init=self.theta_y_init,
-                    theta_q_init=self.theta_q_init
+                    theta_q_init=self.theta_q_init,
+                    Q_init=self.Q_init
                 )
             elif self.variant == 'No_W':
                 sampler = GibbsSampler2Layer_No_W(
@@ -635,7 +631,8 @@ class MultiChainSampler_L2_Variants:
                     g_y_init=self.g_y_init,
                     g_q_init=self.g_q_init,
                     theta_y_init=self.theta_y_init,
-                    theta_q_init=self.theta_q_init
+                    theta_q_init=self.theta_q_init,
+                    Q_init=self.Q_init
                 )
             else:  # No_W_Selective
                 sampler = GibbsSampler2Layer_No_W_Selective(
@@ -662,24 +659,35 @@ class MultiChainSampler_L2_Variants:
                     g_y_init=self.g_y_init,
                     g_q_init=self.g_q_init,
                     theta_y_init=self.theta_y_init,
-                    theta_q_init=self.theta_q_init
+                    theta_q_init=self.theta_q_init,
+                    Q_init=self.Q_init
                 )
             
             # Run sampler
             samples = sampler.run(verbose=verbose)
+            self.chains_timing.append({
+                "chain": chain_idx + 1,
+                "lambda_sampler": "not_applicable",
+                **sampler.timing.as_dict(),
+            })
             
+            if getattr(self, 'sampling_only', False):
+                complete_chain(self, samples, chain_idx + 1, start_time)
+                continue
+
             # Compute metrics
             metrics = Bayesian_Metrics_with_quantiles_variant_2layer(
                 samples, X_train, Y_train, X_test, Y_test,
                 variant=self.variant,
                 W_fixed=self.W_fixed,
                 column_indices=self.column_indices if self.variant == 'No_W_Selective' else None,
-                kernel_type=self.kernel_type
+                kernel_type=self.kernel_type,
+                response_mean=getattr(self,'response_mean',0.),response_scale=getattr(self,'response_scale',1.)
             )
             
             self.chains_samples.append(samples)
             self.chains_metrics.append(metrics)
-            self.computation_times.append(time.time() - start_time)
+            self.computation_times.append(time.perf_counter() - start_time)
             
             if verbose:
                 print(f"\nChain {chain_idx + 1} complete in {self.computation_times[-1]:.2f}s")
@@ -690,6 +698,9 @@ class MultiChainSampler_L2_Variants:
                 print(f"  CRPS: {metrics['CRPS']:.4f}")
                 print(f"  BIC: {metrics['BIC']:.4f}")
         
+        if getattr(self, 'sampling_only', False):
+            return sampling_result(self)
+
         # Compute convergence diagnostics
         convergence = self._compute_convergence_diagnostics()
         
@@ -741,6 +752,7 @@ class MultiChainSampler_L2_Variants:
             'convergence': convergence,
             'metrics_summary': metrics_summary,
             'computation_times': self.computation_times,
+            'chains_timing': self.chains_timing,
             'variant': self.variant
         }
         
@@ -813,60 +825,18 @@ class MultiChainSampler_L2_Variants:
         
         return r_hat
     
-    def create_all_diagnostics(self, output_dir: str = './diagnostics'):
-        """Create all diagnostic plots."""
-        import os
-        os.makedirs(output_dir, exist_ok=True)
-        
-        # Trace plots (combine all chains)
-        tau2_all_chains = [_sample_array(s, 'tau2_y', 'tau2') for s in self.chains_samples]
-        g_y_all_chains = [s['g_y'] for s in self.chains_samples]
-        plot_trace(tau2_all_chains, 'tau2_y', output_dir)
-        plot_trace(g_y_all_chains, 'g_y', output_dir)
-        
-        # For theta_y and theta_q, handle both scalar and vector cases
-        theta_y_all_chains = [s['theta_y'] for s in self.chains_samples]
-        if theta_y_all_chains[0].ndim == 0:
-            plot_trace([c.flatten() for c in theta_y_all_chains], 'theta_y', output_dir)
-        else:
-            n_dims = theta_y_all_chains[0].shape[1] if theta_y_all_chains[0].ndim > 1 else 1
-            if n_dims == 1:
-                plot_trace([c.flatten() for c in theta_y_all_chains], 'theta_y', output_dir)
-            else:
-                for d in range(n_dims):
-                    plot_trace([c[:, d] if c.ndim > 1 else c for c in theta_y_all_chains], 
-                              f'theta_y_d{d}', output_dir)
-        
-        theta_q_all_chains = [s['theta_q'] for s in self.chains_samples]
-        if theta_q_all_chains[0].ndim == 0:
-            plot_trace([c.flatten() for c in theta_q_all_chains], 'theta_q', output_dir)
-        else:
-            n_dims = theta_q_all_chains[0].shape[1] if theta_q_all_chains[0].ndim > 1 else 1
-            if n_dims == 1:
-                plot_trace([c.flatten() for c in theta_q_all_chains], 'theta_q', output_dir)
-            else:
-                for d in range(n_dims):
-                    plot_trace([c[:, d] if c.ndim > 1 else c for c in theta_q_all_chains], 
-                              f'theta_q_d{d}', output_dir)
-        
-        # Density plots (combine all chains)
-        tau2_all_chains = [_sample_array(s, 'tau2_y', 'tau2') for s in self.chains_samples]
-        g_y_all_chains = [s['g_y'] for s in self.chains_samples]
-        plot_density(tau2_all_chains, 'tau2_y', output_dir)
-        plot_density(g_y_all_chains, 'g_y', output_dir)
-        
-        # Actual vs Predicted
-        if len(self.chains_metrics) > 0:
-            pred_mean = self.chains_metrics[0]['pred_mean']
-            plot_actual_vs_predicted(Y_test=None, pred_mean=pred_mean, 
-                                   output_dir=output_dir, variant=self.variant)
-        
-        # Convergence diagnostics
-        convergence = self._compute_convergence_diagnostics()
-        plot_convergence_diagnostics(convergence, output_dir)
-        
-        # Metrics comparison
-        plot_metrics_comparison_table(self.chains_metrics, output_dir)
+    def create_all_diagnostics(self, output_dir: str = './plots', *, include_metrics=True):
+        """Save every parameter component and the existing predictions consistently."""
+        from BDR_matrix_entry_plots import write_matrix_entry_plots
+        from BDR_result_plots import write_result_plots
+        self.matrix_entry_plot_files = write_matrix_entry_plots(self.chains_samples, output_dir)
+        from BDR_timing_plots import write_sampling_timing_plots
+        self.timing_plot_files = write_sampling_timing_plots(
+            {'chains_timing': getattr(self, 'chains_timing', [])}, output_dir)
+        write_result_plots({'chains_metrics': self.chains_metrics,
+                            'chains_timing':getattr(self,'chains_timing',[])}, output_dir,
+                           y_test=self.Y_test, legacy_prediction='pred_vs_actual.png',
+                           include_metrics=include_metrics)
 
 
 if __name__ == "__main__":

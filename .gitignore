@@ -1,3 +1,8 @@
-.DS_Store
 __pycache__/
-*.pyc
+*.py[cod]
+.DS_Store
+.venv/
+simulation_outputs/
+application_outputs/
+Results_Plot/
+*.log

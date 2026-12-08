@@ -5,14 +5,14 @@ This module implements MCMC and MLE sampling functions for all parameters in 1, 
 Deep Gaussian Process models with dimensionality reduction to D>1 (e.g., D=2, 3, 5, etc.).
 
 Key differences from D=1 module:
-    - θ (theta_D) is now a VECTOR with one lengthscale per dimension
-    - Uses separable squared exponential kernel
+    - θ is shared for isotropic kernels, dimension-specific for separable
+    - Supports both squared exponential and Matérn kernels at every D
     - W is a matrix (p × D) on Stiefel manifold St(p, D)
 
 Parameters sampled:
     - τ² (tau2): Observation noise variance (scalar)
     - g: Nugget parameter (scalar)
-    - θ (theta_D): Lengthscale parameters (D-dimensional vector)
+    - θ (theta_D): One shared lengthscale, or D separable lengthscales
     - W: Projection matrix (p × D) on Stiefel manifold
     - M, V, Λ: Matrix Langevin prior parameters
 """
@@ -24,6 +24,10 @@ from scipy.linalg import svd, qr, null_space
 from numpy.linalg import norm, matrix_rank
 import warnings
 from typing import Tuple, Optional, Dict, Union
+from two_layer_q_ess import sample_two_layer_q
+from three_layer_qr_ess import sample_r as sample_three_layer_r, sample_q as sample_three_layer_q
+from gp_numerics import regularize_gp_covariance
+from sampling_timing import record_acceptance
 
 # Add path for covariance module
 import sys
@@ -32,6 +36,9 @@ base_dir = Path(__file__).parent.parent
 covar_path = str(base_dir / "Covariance Functions")
 if covar_path not in sys.path:
     sys.path.insert(0, covar_path)
+if str(base_dir) not in sys.path:
+    sys.path.insert(0,str(base_dir))
+from kernel_parameters import lengthscale_values
 
 # Import from covariance kernel module (dynamic path, works at runtime)
 from covariance_kernel_functions_and_gradients_W import (  # type: ignore[import]
@@ -81,11 +88,9 @@ def get_kernel_instance(kernel_type: str, theta_D: np.ndarray,
     g = float(g)
     
     if kernel_type == 'isotropic_squared_exponential':
-        # For isotropic, use first element of theta_D or average
-        if np.isscalar(theta_D) or (isinstance(theta_D, np.ndarray) and theta_D.size == 1):
-            theta = float(theta_D if np.isscalar(theta_D) else theta_D.item())
-        else:
-            theta = float(theta_D[0]) if len(theta_D) > 0 else 1.0
+        # Legacy saved states may contain redundant entries. The isotropic
+        # covariance uses one shared value; new starts/updates validate size.
+        theta = float(np.asarray(theta_D,dtype=float).reshape(-1)[0])
         return IsotropicSquaredExponentialKernel(lengthscale=theta, nugget=g, tau2=tau2)
     elif kernel_type == 'separable_squared_exponential':
         if np.isscalar(theta_D) or (isinstance(theta_D, np.ndarray) and theta_D.size == 1):
@@ -100,10 +105,7 @@ def get_kernel_instance(kernel_type: str, theta_D: np.ndarray,
                     theta_array = theta_array[:D]
         return SeparableSquaredExponentialKernel(lengthscales=theta_array, nugget=g, tau2=tau2)
     elif kernel_type == 'isotropic_matern32':
-        if np.isscalar(theta_D) or (isinstance(theta_D, np.ndarray) and theta_D.size == 1):
-            theta = float(theta_D if np.isscalar(theta_D) else theta_D.item())
-        else:
-            theta = float(theta_D[0]) if len(theta_D) > 0 else 1.0
+        theta = float(np.asarray(theta_D,dtype=float).reshape(-1)[0])
         return IsotropicMatern32Kernel(lengthscale=theta, nugget=g, tau2=tau2)
     elif kernel_type == 'separable_matern32':
         if np.isscalar(theta_D) or (isinstance(theta_D, np.ndarray) and theta_D.size == 1):
@@ -235,7 +237,7 @@ def covar_sep(Z: np.ndarray, theta: np.ndarray, g: float) -> np.ndarray:
         g: Nugget parameter
         
     Returns:
-        Covariance matrix Σ = C + g*I
+        Covariance matrix Σ = C + (g + numerical_jitter)*I
     """
     n = Z.shape[0]
     D = Z.shape[1]
@@ -250,7 +252,7 @@ def covar_sep(Z: np.ndarray, theta: np.ndarray, g: float) -> np.ndarray:
             C_matrix[i, j] = np.exp(-sum_term)
     
     Sigma = C_matrix + g * np.eye(n)
-    return Sigma
+    return regularize_gp_covariance(Sigma)
 
 
 def rmf_vectorN(kmu):
@@ -312,14 +314,14 @@ def rmf_matrixN(M):
 def rmf_matrix_gibbsN(M, Xn, rscol=None):
     """Gibbs sampling for matrix-variate von Mises-Fisher (version N for M sampling)."""
     if rscol is None:
-        rscol = max(2, min(round(np.log(M.shape[0])), M.shape[1]))
+        rscol = min(M.shape[1], max(2, round(np.log(M.shape[0]))))
     U, S, Vt = svd(M, full_matrices=False)
     H = U[:, :M.shape[1]] @ np.diag(S)
-    Yn = Xn @ Vt
+    Yn = Xn @ Vt.T
     m, R = H.shape
-    for _ in range(round(R / rscol)):
+    for _ in range(max(1, int(np.ceil(R / rscol)))):
         rn = np.random.choice(np.arange(R), rscol, replace=False)
-        Nn = NullC(np.delete(Yn, -rn, axis=1))
+        Nn = NullC(np.delete(Yn, rn, axis=1))
         yn = rmf_matrixN(Nn.T @ H[:, rn])
         Yn[:, rn] = Nn @ yn
     return Yn @ Vt
@@ -328,14 +330,14 @@ def rmf_matrix_gibbsN(M, Xn, rscol=None):
 def rmf_matrix_gibbs(M, Xn, rscol=None):
     """Gibbs sampling for matrix-variate von Mises-Fisher (for V sampling)."""
     if rscol is None:
-        rscol = max(2, min(round(np.log(M.shape[0])), M.shape[1]))
+        rscol = min(M.shape[1], max(2, round(np.log(M.shape[0]))))
     U, S, Vt = svd(M, full_matrices=False)
     H = U[:, :M.shape[1]] @ np.diag(S)
-    Yn = Xn @ Vt
+    Yn = Xn @ Vt.T
     m, R = H.shape
-    for _ in range(round(R / rscol)):
+    for _ in range(max(1, int(np.ceil(R / rscol)))):
         rn = np.random.choice(np.arange(R), rscol, replace=False)
-        Nn = NullC(np.delete(Yn, -rn, axis=1))
+        Nn = NullC(np.delete(Yn, rn, axis=1))
         yn = rmf_matrix(Nn.T @ H[:, rn])
         Yn[:, rn] = Nn @ yn
     return Yn @ Vt
@@ -544,7 +546,7 @@ def estimate_theta_D_MLE(Y: np.ndarray, input_matrix: np.ndarray, W: np.ndarray,
             log_liks[i] = log_likelihood_gp(g, Z, Y, theta_test, tau2, kernel_type=kernel_type)
         
         idx_max = np.argmax(log_liks)
-        theta_mle = np.full(D, theta_grid[idx_max])
+        theta_mle = np.array([theta_grid[idx_max]])
         
         return theta_mle
 
@@ -582,7 +584,7 @@ def estimate_all_hyperparameters_MLE(Y: np.ndarray, input_matrix: np.ndarray, W:
     """
     tau2 = tau2_init
     g = g_init
-    theta_D = theta_init if theta_init is not None else np.ones(D)
+    theta_D = lengthscale_values(theta_init,D,kernel_type)
     
     if verbose:
         print("Iterative MLE Estimation (D>1):")
@@ -718,6 +720,7 @@ def sample_g(Y: np.ndarray, input_matrix: np.ndarray, W: np.ndarray,
     g_prop = np.random.uniform((l * g_curr) / u, (u * g_curr) / l)
     
     if g_prop <= 0 or g_prop > 0.1:
+        record_acceptance(False)
         return g_curr
     
     ru = np.random.uniform(0, 1)
@@ -733,8 +736,10 @@ def sample_g(Y: np.ndarray, input_matrix: np.ndarray, W: np.ndarray,
     lpost_prop = log_lik_prop + log_prior_prop
     
     if lpost_prop > lpost_curr:
+        record_acceptance(True)
         return g_prop
     else:
+        record_acceptance(False)
         return g_curr
 
 
@@ -746,7 +751,8 @@ def sample_theta_D(Y: np.ndarray, input_matrix: np.ndarray, W: np.ndarray,
     """
     Sample lengthscale vector θ using Metropolis-Hastings.
     
-    For D>1, θ is a vector with one lengthscale per dimension.
+    Isotropic kernels have one shared θ regardless of D.
+    Separable kernels have one lengthscale per input dimension.
     For separable kernels, samples each dimension separately (column-wise input, same response).
     
     Args:
@@ -765,6 +771,24 @@ def sample_theta_D(Y: np.ndarray, input_matrix: np.ndarray, W: np.ndarray,
         Sampled θ vector (D,) or scalar for dimension-wise
     """
     n = len(Y)
+    if kernel_type.startswith('isotropic_'):
+        # One shared lengthscale, evaluated on all projected input coordinates.
+        Z = input_matrix if W.shape == (n,n) else input_matrix @ W
+        Z = np.asarray(Z).reshape(n,-1)
+        current = float(lengthscale_values(theta_D_curr,Z.shape[1],kernel_type)[0])
+        proposal = float(np.random.uniform(l*current/u,u*current/l))
+        if proposal <= 0 or proposal > 20:
+            record_acceptance(False)
+            return np.array([current])
+        eps = np.sqrt(np.finfo(float).eps)
+        log_current = log_likelihood_gp(g,Z,Y,np.array([current]),tau2,kernel_type=kernel_type)
+        log_proposal = log_likelihood_gp(g,Z,Y,np.array([proposal]),tau2,kernel_type=kernel_type)
+        log_current += (gamma1-1)*np.log(current-eps)-gamma2*(current-eps)
+        log_proposal += (gamma1-1)*np.log(proposal-eps)-gamma2*(proposal-eps)
+        log_accept = log_proposal-log_current+np.log(current)-np.log(proposal)
+        accepted = np.log(np.random.uniform(0,1)) < log_accept
+        record_acceptance(accepted)
+        return np.array([proposal if accepted else current])
     # Check if input_matrix is already in latent space (multi-layer case)
     if W.shape[0] == W.shape[1] and W.shape[0] == n:
         # Multi-layer case: input_matrix is already Q or R (latent space)
@@ -788,6 +812,7 @@ def sample_theta_D(Y: np.ndarray, input_matrix: np.ndarray, W: np.ndarray,
         theta_D_prop = np.random.uniform((l * theta_D_curr) / u, (u * theta_D_curr) / l)
 
         if np.any(theta_D_prop <= 0) or np.any(theta_D_prop > 20):
+            record_acceptance(False)
             return theta_D_curr
 
         ru = np.random.uniform(0, 1)
@@ -803,7 +828,9 @@ def sample_theta_D(Y: np.ndarray, input_matrix: np.ndarray, W: np.ndarray,
         lpost_prop = log_lik_prop + log_prior_prop
 
         if lpost_prop > lpost_curr:
+            record_acceptance(True)
             return theta_D_prop
+        record_acceptance(False)
         return theta_D_curr
     # Check if this is dimension-wise sampling (W is 1x1 identity)
     elif W.shape == (1, 1) and input_matrix.shape[1] == 1:
@@ -816,6 +843,7 @@ def sample_theta_D(Y: np.ndarray, input_matrix: np.ndarray, W: np.ndarray,
         theta_prop = np.random.uniform((l * theta_curr) / u, (u * theta_curr) / l)
         
         if theta_prop <= 0 or theta_prop > 20:
+            record_acceptance(False)
             return np.array([theta_curr])
         
         ru = np.random.uniform(0, 1)
@@ -838,8 +866,10 @@ def sample_theta_D(Y: np.ndarray, input_matrix: np.ndarray, W: np.ndarray,
         lpost_prop = log_lik_prop + log_prior_prop
         
         if lpost_prop > lpost_curr:
+            record_acceptance(True)
             return np.array([theta_prop])
         else:
+            record_acceptance(False)
             return np.array([theta_curr])
     else:
         # Full vector sampling (for isotropic kernels or when not dimension-wise)
@@ -850,6 +880,7 @@ def sample_theta_D(Y: np.ndarray, input_matrix: np.ndarray, W: np.ndarray,
         theta_D_prop = np.random.uniform((l * theta_D_curr) / u, (u * theta_D_curr) / l)
         
         if np.any(theta_D_prop <= 0) or np.any(theta_D_prop > 20):
+            record_acceptance(False)
             return theta_D_curr
         
         ru = np.random.uniform(0, 1)
@@ -872,8 +903,10 @@ def sample_theta_D(Y: np.ndarray, input_matrix: np.ndarray, W: np.ndarray,
         lpost_prop = log_lik_prop + log_prior_prop
         
         if lpost_prop > lpost_curr:
+            record_acceptance(True)
             return theta_D_prop
         else:
+            record_acceptance(False)
             return theta_D_curr
 
 
@@ -1081,13 +1114,13 @@ def sample_W_HMC_stiefel(Y: np.ndarray, X: np.ndarray, W: np.ndarray,
                         g_r: Optional[Union[float, np.ndarray]] = None) -> np.ndarray:
     """
     Sample W from Stiefel manifold using HMC with geodesic flows (D>1).
-    
+
     Args:
         Y: Response vector (n,)
         X: Design matrix (n, p)
         W: Current projection matrix (p, D)
         F_Wprior: Prior parameter
-        M: Number of samples
+        M: Number of HMC transitions, including rejected proposals
         eps: Step size
         T_step: Leapfrog steps
         use_tf: Use TensorFlow
@@ -1101,23 +1134,25 @@ def sample_W_HMC_stiefel(Y: np.ndarray, X: np.ndarray, W: np.ndarray,
             layer 1 requires: tau2_y, theta_D_y, g_y
             layer 2 additionally requires: tau2_q, theta_D_q, g_q
             layer 3 additionally requires: tau2_r, theta_D_r, g_r
-        
+
     Returns:
-        Sampled W matrix
+        W after one transition, or a list of M states including rejections
     """
     p, D = W.shape
+    if not isinstance(M, (int, np.integer)) or M < 1:
+        raise ValueError("M must be a positive integer.")
+    if not isinstance(T_step, (int, np.integer)) or T_step < 1:
+        raise ValueError("T_step must be a positive integer.")
+    if not np.isfinite(eps) or eps <= 0:
+        raise ValueError("eps must be finite and positive.")
     hmc_samples = []
-    nn = 0
-    max_hmc_iterations = 1000  # Prevent infinite loop
-    iteration_count = 0
-    
-    while nn < M and iteration_count < max_hmc_iterations:
-        iteration_count += 1
-        
+
+    for _ in range(M):
+
         # Sample momentum
         u = np.random.normal(size=(p, D))
         u_proj = (np.eye(p) - W @ W.T) @ u
-        
+
         # Current log-posterior and gradient
         logPosteriorW, grad_logPosteriorW = loglik_and_gradW_numpy(
             Y, X, W, F_Wprior, use_tf, kernel_type,
@@ -1126,11 +1161,11 @@ def sample_W_HMC_stiefel(Y: np.ndarray, X: np.ndarray, W: np.ndarray,
             theta_D_y=theta_D_y, theta_D_q=theta_D_q, theta_D_r=theta_D_r,
             g_y=g_y, g_q=g_q, g_r=g_r
         )
-        
+
         H_old = logPosteriorW - np.linalg.norm(u_proj.flatten())**2 / 2.0
-        
+
         W_star = W.copy()
-        
+
         # Leapfrog integration
         for i in range(T_step):
             # Half step for momentum
@@ -1143,10 +1178,10 @@ def sample_W_HMC_stiefel(Y: np.ndarray, X: np.ndarray, W: np.ndarray,
             )
             u_new = u_proj + eps * grad_logPosteriorW / 2
             u_new_proj = (np.eye(p) - W_star @ W_star.T) @ u_new
-            
+
             # Geodesic flow on Stiefel manifold (Cayley transform approximation)
             A = u_new_proj @ W_star.T - W_star @ u_new_proj.T
-            
+
             # Safety check for matrix inversion
             try:
                 I_minus_A = np.eye(p) - eps * A / 2
@@ -1161,10 +1196,10 @@ def sample_W_HMC_stiefel(Y: np.ndarray, X: np.ndarray, W: np.ndarray,
             except np.linalg.LinAlgError:
                 # Fallback: use QR-based update
                 W_star, _ = np.linalg.qr(W_star + eps * u_new_proj)
-            
+
             # Re-orthonormalize to maintain numerical stability
             W_star, _ = np.linalg.qr(W_star)
-            
+
             # Update momentum
             logPosteriorW, grad_logPosteriorW = loglik_and_gradW_numpy(
                 Y, X, W_star, F_Wprior, use_tf, kernel_type,
@@ -1176,30 +1211,23 @@ def sample_W_HMC_stiefel(Y: np.ndarray, X: np.ndarray, W: np.ndarray,
             u_new = u_proj + eps * grad_logPosteriorW / 2
             u_new_proj = (np.eye(p) - W_star @ W_star.T) @ u_new
             u_proj = u_new_proj.copy()
-        
+
         # Compute new Hamiltonian
         H_new = logPosteriorW - np.linalg.norm(u_new_proj.flatten())**2 / 2.0
-        
-        # Accept/reject with numerical stability
+
+        # H stores log posterior minus kinetic energy; larger is favorable.
         delta_H = H_new - H_old
-        if delta_H > 10:  # Prevent overflow
-            accept_prob = 0.0
-        elif delta_H < -10:  # Always accept
-            accept_prob = 1.0
-        else:
-            accept_prob = np.exp(delta_H)
-        
-        if np.random.uniform() < accept_prob:
-            W = W_star.copy()
-            hmc_samples.append(W)
-            nn += 1
-    
-    # If we didn't get enough samples, use the last W
-    if nn < M:
-        warnings.warn(f"HMC (D>1): Only generated {nn}/{M} samples after {max_hmc_iterations} iterations. Using last W.")
-        while len(hmc_samples) < M:
-            hmc_samples.append(W.copy())
-    
+        accepted = False
+        if np.isfinite(delta_H):
+            with np.errstate(divide="ignore"):
+                log_uniform = np.log(np.random.uniform())
+            if log_uniform < min(0.0, delta_H):
+                W = W_star.copy()
+                accepted = True
+        # A rejection is a complete transition that repeats the current W.
+        record_acceptance(accepted, algorithm='hmc')
+        hmc_samples.append(W.copy())
+
     return hmc_samples[0] if M == 1 else hmc_samples
 
 
@@ -1238,7 +1266,7 @@ def sample_M(W: np.ndarray, Lambda: np.ndarray, V: np.ndarray, p: int,
     Sample M from matrix von Mises-Fisher distribution using Gibbs sampling.
     
     Full conditional:
-        M | W, Λ, V ~ MF(W @ Λ @ V + prior_M)
+        M | W, Λ, V ~ MF((W @ V) @ Λ  + prior_M)
     
     Args:
         W: Projection matrix (p, D)
@@ -1263,7 +1291,7 @@ def sample_M(W: np.ndarray, Lambda: np.ndarray, V: np.ndarray, p: int,
     else:
         Lambda_diag = Lambda
     
-    M_param = W @ Lambda_diag @ V + prior_M
+    M_param = (W @ V ) @ Lambda_diag + prior_M
     
     return _sample_matrix_vmf_gibbs(
         M_param,
@@ -1322,126 +1350,10 @@ def sample_V(W: np.ndarray, Lambda: np.ndarray, M: np.ndarray, D: int,
     )
 
 
-def laplace_approximate_0F1(p: int, lambdas: np.ndarray) -> float:
-    """Laplace approximation for hypergeometric function ₀F₁."""
-    lambdas_flat = lambdas.flatten()
-    d = len(lambdas_flat)
-    
-    y_hat = (2 * lambdas_flat / p) / (1 + np.sqrt(4 * lambdas_flat**2 / p**2 + 1))
-    
-    R_01 = 1.0
-    for i in range(d):
-        for j in range(i, d):
-            R_01 *= (1 - y_hat[i]**2 * y_hat[j]**2)
-    
-    product_term = 1.0
-    for i in range(d):
-        product_term *= (1 - y_hat[i]**2)**(p / 2) * np.exp(lambdas_flat[i] * y_hat[i])
-    
-    oF1 = (1 / np.sqrt(R_01)) * product_term
-    return oF1
 
 
-def likelihood_lambda(V: np.ndarray, M: np.ndarray, Lambda: np.ndarray, 
-                     W: np.ndarray, p: int) -> float:
-    """Compute likelihood for Lambda parameter."""
-    Lambda_diag = np.diag(Lambda.flatten())
-    exponential_term = np.sum(np.diag(V.T @ Lambda_diag @ M.T @ W))
-    likelihood_value = np.exp(exponential_term) / laplace_approximate_0F1(p, Lambda)
-    return likelihood_value
 
 
-def sample_Lambda_slice(Lambda_cur: np.ndarray, prior_value: np.ndarray,
-                        M: np.ndarray, V: np.ndarray, W: np.ndarray,
-                        p: int, max_iter: int = 1000, epsilon: float = 2.0,
-                        max_outer_attempts: int = 10) -> np.ndarray:
-    """
-    Sample Lambda using elliptical slice sampling.
-    
-    STRICT CONSTRAINT: Lambda values must be in descending order (lambda_1 > lambda_2 > ... > lambda_D).
-    Any proposal that violates this constraint is automatically rejected.
-    
-    Args:
-        Lambda_cur: Current Lambda value (diagonal matrix (D, D) or vector (D,))
-        prior_value: Prior value (nu) - same shape as Lambda_cur
-        M, V, W: Model matrices
-        p: Dimension
-        max_iter: Maximum slice-shrink iterations per bracket
-        epsilon: Minimum threshold for Lambda values
-        max_outer_attempts: Maximum bracket restarts before falling back to the
-            current Lambda value
-        
-    Returns:
-        Sampled Lambda with values in descending order
-    """
-    def extract_diagonal(Lambda_arr: np.ndarray) -> np.ndarray:
-        """Extract diagonal values from Lambda (handles both matrix and vector)."""
-        if Lambda_arr.ndim == 2:
-            return np.diag(Lambda_arr)
-        else:
-            return Lambda_arr.flatten()
-    
-    def is_descending_order(lambda_vals: np.ndarray) -> bool:
-        """
-        Check if Lambda values are in strictly descending order.
-        
-        Returns:
-            True if lambda_1 > lambda_2 > ... > lambda_D, False otherwise
-        """
-        if len(lambda_vals) <= 1:
-            return True
-        # Check that all consecutive pairs are in descending order
-        diffs = np.diff(lambda_vals)
-        return np.all(diffs < 0)  # Strictly descending: all differences < 0
-    
-    cur_log_like = likelihood_lambda(V, M, Lambda_cur, W, p)
-    nu = prior_value
-
-    # Keep resampling until a valid descending Lambda proposal is accepted.
-    # No fallback sorting is used; if no valid value is found, keep Lambda_cur.
-    for _ in range(max_outer_attempts):
-        phi = np.random.uniform(0, 2 * np.pi)
-        phi_min = phi - 2 * np.pi
-        phi_max = phi
-        iterations = 0
-        Lambda_cur_ess = Lambda_cur.copy()
-        
-        # ESS loop: try to find a valid sample with descending order
-        while iterations < max_iter:
-            iterations += 1
-            
-            Lambda_prop = np.cos(phi) * Lambda_cur_ess + np.sin(phi) * nu
-            
-            # Extract diagonal values for checking
-            lambda_prop_vals = extract_diagonal(Lambda_prop)
-            
-            # STRICT CONDITION 1: All values must be > epsilon (positivity)
-            # STRICT CONDITION 2: Values must be in descending order
-            if np.all(lambda_prop_vals > epsilon) and is_descending_order(lambda_prop_vals):
-                prop_log_like = likelihood_lambda(V, M, Lambda_prop, W, p)
-                
-                if prop_log_like > cur_log_like:
-                    # New point is on the slice and satisfies all constraints
-                    # Verify descending order one more time before accepting
-                    if is_descending_order(lambda_prop_vals):
-                        # Successfully sampled with descending order, return immediately
-                        return Lambda_prop
-            
-            # If proposal doesn't satisfy constraints, shrink slice and continue
-            if phi > 0:
-                phi_max = phi
-            elif phi < 0:
-                phi_min = phi
-            else:
-                phi = np.random.uniform(-epsilon, epsilon)
-            
-            phi = np.random.uniform(phi_min, phi_max)
-
-    warnings.warn(
-        "Lambda slice sampler did not find a valid descending proposal; keeping current Lambda.",
-        RuntimeWarning
-    )
-    return Lambda_cur
 
 
 def covar_sepp(Z, d, g):
@@ -1452,7 +1364,7 @@ def covar_sepp(Z, d, g):
         for j in range(n):
             sum_term = np.sum((Z[i, :] - Z[j, :])**2)
             C_matrix[i, j] = np.exp(-sum_term / (2 * d**2))
-    return C_matrix + g * np.eye(n)
+    return regularize_gp_covariance(C_matrix + g * np.eye(n))
 
 
 def log_likelihoodd(g, Z, Y, theta_D, tau2):
@@ -1467,132 +1379,22 @@ def log_likelihoodd(g, Z, Y, theta_D, tau2):
 
 def sample_R_3layer_ESS(Y, R_current, Z, g_q, theta_q, theta_r, g_r,
                         tau2_q=1.0, tau2_r=1.0,
-                        kernel_type: str = 'separable_squared_exponential'):
-    """
-    Sample latent R for 3-layer using ESS (D>1).
-    
-    For 3-layer: R is the innermost latent layer
-        Q | R, θ_q, g_q, τ²_q ~ GP(0, τ²_q(C_q + g_q*I))
-        R | Z, θ_r, g_r, τ²_r ~ GP(0, τ²_r(C_r + g_r*I)) where Z = XW
-    
-    Args:
-        Y: Q values (n, D) used as "response" for R likelihood
-        R_current: Current R values (n, D)
-        Z: Projected inputs Z = XW (n, D) used for R prior
-        g_q: Nugget for Q layer
-        theta_q: Lengthscale vector for Q layer (D,)
-        theta_r: Lengthscale vector for R layer (D,)
-        g_r: Nugget for R layer
-        tau2_q: Variance for Q|R likelihood kernel (scalar or length-D vector)
-        tau2_r: Variance for R|Z prior kernel (scalar or length-D vector)
-        kernel_type: Kernel type for covariance functions
-        
-    Returns:
-        Updated R (n, D)
-    """
-    N, D = R_current.shape
-    
-    # Extract scalar nugget from g_q (should be 0.0 for latent layers)
-    g_q_val = g_q[0] if hasattr(g_q, '__len__') and len(g_q) > 1 else (g_q if np.isscalar(g_q) else g_q[0])
-    tau2_q_val = tau2_q[0] if hasattr(tau2_q, '__len__') and len(tau2_q) > 1 else (tau2_q if np.isscalar(tau2_q) else tau2_q[0])
-    
-    # Create kernel instance for Q layer likelihood (Q | R)
-    kernel_q = get_kernel_instance(kernel_type, theta_q, g_q_val, tau2_q_val, D)
-    
-    # Compute current log-likelihood using kernel
-    # Y is Q (n, D), but for separable kernels we need to handle it dimension-wise
-    # For now, use the first dimension or sum across dimensions
-    # Actually, for 3-layer, Q | R means we need to compute likelihood for each dimension
-    # But the kernel expects (n,) response, so we'll use Q[:, 0] or sum
-    # For simplicity, use first dimension (this matches the dimension-wise ESS loop)
-    Q_for_likelihood = Y[:, 0] if Y.ndim > 1 else Y
-    R_for_likelihood = R_current[:, 0].reshape(-1, 1) if R_current.ndim > 1 else R_current
-    
-    def log_likelihood_R(R):
-        # For dimension-wise ESS, we update one dimension at a time
-        # So we compute likelihood using the current R with updated dimension
-        # Use first dimension for likelihood computation (will be updated in loop)
-        R_use = R[:, 0].reshape(-1, 1) if R.ndim > 1 else R
-        return kernel_q.log_likelihood(Q_for_likelihood, R_use)
-    
-    ll_prev = log_likelihood_R(R_current)
-    
-    for i in range(D):
-        # Sample from prior for dimension i: R[:,i] ~ N(0, C_r)
-        # For prior, use isotropic kernel with theta_r[i] as lengthscale
-        # Prior is based on Z (not R_current)
-        g_r_val = g_r[i] if hasattr(g_r, '__len__') and len(g_r) > 1 else (g_r if np.isscalar(g_r) else g_r[0])
-        tau2_r_val = tau2_r[i] if hasattr(tau2_r, '__len__') and len(tau2_r) > 1 else (tau2_r if np.isscalar(tau2_r) else tau2_r[0])
-        kernel_r_prior = get_kernel_instance('isotropic_squared_exponential',
-                                            np.array([theta_r[i]]), g_r_val, tau2_r_val, D)
-        cov = kernel_r_prior.compute_covariance(Z, Z)
-        R_prior = np.random.multivariate_normal(mean=np.zeros(N), cov=cov)
-        
-        a, amin, amax = np.random.uniform(0, 2*np.pi), 0, 2*np.pi
-        amin, amax = a - 2*np.pi, a
-        ll_threshold = ll_prev + np.log(np.random.uniform())
-        
-        accept, count, R_prev_i = False, 0, R_current[:, i].copy()
-        while not accept:
-            count += 1
-            R_current[:, i] = R_prev_i * np.cos(a) + R_prior * np.sin(a)
-            new_logl = log_likelihood_R(R_current)
-            
-            if new_logl > ll_threshold:
-                ll_prev, accept = new_logl, True
-            else:
-                amin, amax = (a, amax) if a < 0 else (amin, a)
-                a = np.random.uniform(amin, amax)
-                if count > 1000:
-                    R_current[:, i] = R_prev_i
-                    break
-    return R_current
+                        kernel_type='separable_squared_exponential', ll_prev=None, prior_mean=None):
+    """Three-layer R matrix ESS: likelihood Q|R and full prior R|XW."""
+    return sample_three_layer_r(
+        Y,w_t=R_current,z_t=Z,g=g_q,theta_y=theta_q,theta_w=theta_r,
+        ll_prev=ll_prev,prior_mean=prior_mean,tau2=tau2_q,
+        g_r=g_r,tau2_r=tau2_r,kernel_type=kernel_type,kernel_factory=get_kernel_instance)
 
 
 def sample_Q_3layer_ESS(Q_current, R, Y, g_y, theta_y, g_q, theta_q,
                         tau2_y=1.0, tau2_q=1.0,
-                        kernel_type: str = 'separable_squared_exponential'):
-    """Sample latent Q for 3-layer using ESS (D>1)."""
-    N, D = Q_current.shape
-    
-    # Create kernel instance for Y layer likelihood (Y | Q)
-    kernel_y = get_kernel_instance(kernel_type, theta_y, g_y, tau2_y, D)
-    
-    # Compute current log-likelihood using kernel
-    def log_likelihood_Q(Q):
-        return kernel_y.log_likelihood(Y, Q)
-    
-    ll_prev = log_likelihood_Q(Q_current)
-    
-    for i in range(D):
-        # Sample from prior for dimension i: Q[:,i] ~ N(0, C_q)
-        # For prior, use isotropic kernel with theta_q[i] as lengthscale
-        g_q_val = g_q[i] if hasattr(g_q, '__len__') and len(g_q) > 1 else (g_q if np.isscalar(g_q) else g_q[0])
-        tau2_q_val = tau2_q[i] if hasattr(tau2_q, '__len__') and len(tau2_q) > 1 else (tau2_q if np.isscalar(tau2_q) else tau2_q[0])
-        kernel_q_prior = get_kernel_instance('isotropic_squared_exponential',
-                                            np.array([theta_q[i]]), g_q_val, tau2_q_val, D)
-        cov = kernel_q_prior.compute_covariance(R, R)
-        Q_prior = np.random.multivariate_normal(mean=np.zeros(N), cov=cov)
-        
-        a = np.random.uniform(0, 2*np.pi)
-        amin, amax = a - 2*np.pi, a
-        ll_threshold = ll_prev + np.log(np.random.uniform())
-        
-        accept, count, Q_prev_i = False, 0, Q_current[:, i].copy()
-        while not accept:
-            count += 1
-            Q_current[:, i] = Q_prev_i * np.cos(a) + Q_prior * np.sin(a)
-            new_logl = log_likelihood_Q(Q_current)
-            
-            if new_logl >= ll_threshold:
-                ll_prev, accept = new_logl, True
-            else:
-                amin, amax = (a, amax) if a < 0 else (amin, a)
-                a = np.random.uniform(amin, amax)
-                if count > 1000:
-                    Q_current[:, i] = Q_prev_i
-                    break
-    return Q_current
+                        kernel_type='separable_squared_exponential', ll_prev=None, prior_mean=None):
+    """Three-layer Q matrix ESS: likelihood Y|Q and full prior Q|updated R."""
+    return sample_three_layer_q(
+        Yout=Y,w_t=Q_current,z_t=R,g=g_y,theta_y=theta_y,theta_w=theta_q,
+        ll_prev=ll_prev,prior_mean=prior_mean,tau2=tau2_y,
+        g_q=g_q,tau2_q=tau2_q,kernel_type=kernel_type,kernel_factory=get_kernel_instance)
 
 
 def covar_isotropic_full(Z, theta_scalar, g):
@@ -1615,104 +1417,35 @@ def covar_isotropic_full(Z, theta_scalar, g):
         for j in range(n):
             sum_term = np.sum((Z[i, :] - Z[j, :])**2)
             C_matrix[i, j] = np.exp(-sum_term / (2 * theta_scalar**2))
-    return C_matrix + g * np.eye(n)
+    return regularize_gp_covariance(C_matrix + g * np.eye(n))
 
 
 
+
+
+def sample_q(Y, w_t, z_t, g, theta_y, theta_w,
+             ll_prev=None, prior_mean=None, tau2=None, *,
+             g_q=0., tau2_q=1., kernel_type='separable_squared_exponential'):
+    """Joint matrix ESS for two-layer Q; g/tau2 belong to the Y likelihood.
+
+    Latent columns have separate theta_w/g_q/tau2_q prior parameters and
+    corresponding projected input columns. One ESS angle updates all Q.
+    """
+    return sample_two_layer_q(
+        Y,w_t,z_t,g_y=g,theta_y=theta_y,theta_q=theta_w,
+        tau2_y=1. if tau2 is None else tau2,g_q=g_q,tau2_q=tau2_q,
+        kernel_type=kernel_type,kernel_factory=get_kernel_instance,
+        ll_prev=ll_prev,prior_mean=prior_mean)
 
 
 def sample_Q_2layer_ESS(Y, Q_current, Z, g_y, theta_y, theta_q, g_q, tau2_y,
-                        tau2_q=1.0,
-                        kernel_type: str = 'separable_squared_exponential'):
-    """
-    Sample latent Q for 2-layer model using Elliptical Slice Sampling (D>1).
-    
-    For 2-layer Deep GP:
-        Y | Q, θ_y, g_y, τ²_y ~ GP(0, τ²_y(C_y + g_y*I))
-        Q | Z, θ_q, g_q, τ²_q ~ GP(0, τ²_q(C_q + g_q*I))
-    
-    Args:
-        Y: Response vector (n,)
-        Q_current: Current Q values (n, D)
-        Z: Projected inputs Z = XW (n, D)
-        g_y: Nugget for Y layer
-        theta_y: Lengthscale vector for Y layer (D,)
-        theta_q: Lengthscale vector for Q layer (D,)
-        g_q: Nugget for Q layer (prior)
-        tau2_y: Observation noise for Y layer
-        tau2_q: Latent variance for Q layer prior (scalar or length-D vector)
-        kernel_type: Kernel type for covariance functions
-        
-    Returns:
-        Updated Q (n, D)
-    """
-    N, D = Q_current.shape
-    
-    # Create kernel instances
-    kernel_y = get_kernel_instance(kernel_type, theta_y, g_y, tau2_y, D)
-    
-    # Compute current log-likelihood using kernel
-    def log_likelihood_Q(Q):
-        return kernel_y.log_likelihood(Y, Q)
-    
-    ll_prev = log_likelihood_Q(Q_current)
-    
-    # Sample each dimension using ESS
-    for i in range(D):
-        # Allow scalar or vector inputs for layer-specific prior parameters.
-        if np.isscalar(g_q):
-            g_q_i = float(g_q)
-        else:
-            g_q_arr = np.asarray(g_q, dtype=float).reshape(-1)
-            g_q_i = float(g_q_arr[i] if g_q_arr.size > 1 else g_q_arr[0])
-
-        if np.isscalar(tau2_q):
-            tau2_q_i = float(tau2_q)
-        else:
-            tau2_q_arr = np.asarray(tau2_q, dtype=float).reshape(-1)
-            tau2_q_i = float(tau2_q_arr[i] if tau2_q_arr.size > 1 else tau2_q_arr[0])
-
-        # Sample from prior for dimension i: Q[:,i] ~ N(0, tau2 * C_q)
-        # For prior, use isotropic kernel with theta_q[i] as lengthscale
-        # (applies single lengthscale to all dimensions of Z for this dimension's prior)
-        # Use isotropic kernel type for prior (single lengthscale applied to full Z)
-        kernel_q_prior = get_kernel_instance('isotropic_squared_exponential', 
-                                            np.array([theta_q[i]]), g_q_i, tau2_q_i, D)
-        cov = kernel_q_prior.compute_covariance(Z, Z)
-        Q_prior = np.random.multivariate_normal(mean=np.zeros(N), cov=cov)
-        
-        # ESS angle and bounds
-        a = np.random.uniform(0, 2 * np.pi)
-        amin, amax = a - 2 * np.pi, a
-        ru = np.random.uniform()
-        ll_threshold = ll_prev + np.log(ru)
-        
-        accept = False
-        count = 0
-        Q_prev_i = Q_current[:, i].copy()
-        
-        while not accept:
-            count += 1
-            Q_current[:, i] = Q_prev_i * np.cos(a) + Q_prior * np.sin(a)
-            
-            new_logl = log_likelihood_Q(Q_current)
-            
-            if new_logl > ll_threshold:
-                ll_prev = new_logl
-                accept = True
-            else:
-                if a < 0:
-                    amin = a
-                else:
-                    amax = a
-                a = np.random.uniform(amin, amax)
-                
-                if count > 100:
-                    print(f"Warning: ESS for Q[:,{i}] reached max iterations (100)")
-                    Q_current[:, i] = Q_prev_i  # Revert
-                    break
-    
-    return Q_current
+                       tau2_q=1.0, kernel_type='separable_squared_exponential',
+                       ll_prev=None, prior_mean=None):
+    """Compatibility entry point used by all existing two-layer Gibbs runners."""
+    return sample_q(
+        Y,w_t=Q_current,z_t=Z,g=g_y,theta_y=theta_y,theta_w=theta_q,
+        ll_prev=ll_prev,prior_mean=prior_mean,tau2=tau2_y,
+        g_q=g_q,tau2_q=tau2_q,kernel_type=kernel_type)
 
 
 if __name__ == "__main__":

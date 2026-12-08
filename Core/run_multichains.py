@@ -8,13 +8,21 @@ ALL hyperparameters are exposed for user configuration.
 import numpy as np
 import sys
 import os
+import json
 from pathlib import Path
 from typing import Optional, Union, List, Dict
 from scipy.linalg import svd
 
-# Lambda prior hyperparameters (Gamma shape-rate)
-LAMBDA_GAMMA_SHAPE = 5.0 / 2.0
-LAMBDA_GAMMA_RATE = 10.0 / 3.0
+base_dir = Path(__file__).resolve().parents[1]
+if str(base_dir) not in sys.path:
+    sys.path.insert(0, str(base_dir))
+
+# User-editable defaults are shared with the experiment runners.
+import bdr_settings as settings
+from data_standardization import DataStandardization
+
+LAMBDA_GAMMA_SHAPE = settings.LAMBDA_GAMMA_SHAPE
+LAMBDA_GAMMA_RATE = settings.LAMBDA_GAMMA_RATE
 
 
 def _draw_prior_lambda_diag(D: int) -> np.ndarray:
@@ -30,8 +38,7 @@ def _draw_prior_lambda_diag(D: int) -> np.ndarray:
     return np.diag(draws)
 
 # Add module directories to path
-base_dir = Path(__file__).parent
-for folder in ["Multichain", "Gibbs Sampling", "Parameter Sampler", "BDR Metrics and Plot", "Data Generation"]:
+for folder in ["Multichain", "Gibbs Sampling", "Parameter Sampler", "Metrics and Plots", "Data Generation"]:
     folder_path = str(base_dir / folder)
     if folder_path not in sys.path:
         sys.path.insert(0, folder_path)
@@ -42,6 +49,12 @@ from multichain_sampler_L1_variants import MultiChainSampler_L1_Variants  # type
 from multichain_sampler_L2_variants import MultiChainSampler_L2_Variants  # type: ignore[import]
 from multichain_sampler_L3_variants import MultiChainSampler_L3_Variants  # type: ignore[import]
 from Data_generation import generate_case1_1d, generate_case1_2d  # type: ignore[import]
+from BDR_metrics import compute_chain_metrics_summary, compute_normal_predictive_case  # type: ignore[import]
+from BDR_marginal_predictive import compute_marginal_predictive, write_marginal_predictive
+from sampling_timing import write_sampling_timing
+from run_artifacts import artifact_path
+from posterior_storage import save_posterior_samples
+from lambda_sampler_backend import LAMBDA_SAMPLERS
 from parameter_sampler_D1 import rmf_matrixN, rmf_matrix  # type: ignore[import]
 from parameter_sampler_Dgeneral import rmf_matrixN as rmf_matrixN_Dgeneral, rmf_matrix as rmf_matrix_Dgeneral  # type: ignore[import]
 
@@ -540,9 +553,7 @@ def get_default_config(D: int, layer: int, n_train: int, p: int) -> dict:
         'u_theta': 2.0,
         
         # Priors: Lambda
-        'nu_lambda': None,
-        'epsilon_lambda': 2.0,
-        'max_iter_lambda': 1000,
+        'lambda_sampler': 'slice_laplace',
         
         # Priors: M and V
         'prior_M': None,  # Default: zeros(p, D)
@@ -612,7 +623,6 @@ def create_config_D1_L1(p: Optional[int] = None, seed: Optional[int] = None, **k
         'alpha1_tau2': 1.0, 'alpha2_tau2': 1000.0,
         'beta1_g': 0.01, 'beta2_g': 0.005, 'l_g': 1.0, 'u_g': 2.0,
         'gamma1_theta': 1.5, 'gamma2_theta': 3.9, 'l_theta': 1.0, 'u_theta': 2.0,
-        'nu_lambda': None, 'epsilon_lambda': 2.0,
         'prior_M': None, 'prior_V': None,
         'tau2_y_init': 0.005, 'g_y_init': 0.00009, 'theta_y_init': 1.0,
         'W_init': None, 'M_init': None, 'V_init': None, 'Lambda_init': None,
@@ -656,10 +666,9 @@ def create_config_D1_L2(p: Optional[int] = None, seed: Optional[int] = None, **k
         'alpha1_tau2': 1.0, 'alpha2_tau2': 1000.0,
         'beta1_g': 0.01, 'beta2_g': 0.005, 'l_g': 1.0, 'u_g': 2.0,
         'gamma1_theta': 1.5,
-        'gamma2_theta_y': 3.9,     # Outer layer (Y): b_y = 3.9
-        'gamma2_theta_q': 3.9/3,   # Inner layer (Q): b_q = 3.9/3 = 1.3
+        'gamma2_theta_y': 3.9,     # Outer layer: b_y = 3.9
+        'gamma2_theta_q': 3.9/3,   # Inner layer: b_q = 3.9/3 = 1.3
         'l_theta': 1.0, 'u_theta': 2.0,
-        'nu_lambda': None, 'epsilon_lambda': 2.0,
         'prior_M': None, 'prior_V': None,
         'tau2_y_init': 0.005, 'tau2_q_init': 0.005, 'g_y_init': 0.00009, 'g_q_init': 0.00009,
         'theta_y_init': 1.0, 'theta_q_init': 1.0,
@@ -704,11 +713,10 @@ def create_config_D1_L3(p: Optional[int] = None, seed: Optional[int] = None, **k
         'alpha1_tau2': 1.0, 'alpha2_tau2': 1000.0,
         'beta1_g': 0.01, 'beta2_g': 0.005, 'l_g': 1.0, 'u_g': 2.0,
         'gamma1_theta': 1.5,
-        'gamma2_theta_y': 3.9,     # Outer layer (Y): b_y = 3.9
-        'gamma2_theta_q': 3.9/3,   # Middle layer (Q): b_q = 3.9/3 = 1.3
-        'gamma2_theta_r': 3.9/6,   # Inner layer (R): b_r = 3.9/6 = 0.65
+        'gamma2_theta_y': 3.9,     # Outer layer: b_y = 3.9
+        'gamma2_theta_q': 3.9/3,   # Middle layer: b_q = 3.9/3 = 1.3
+        'gamma2_theta_r': 3.9/6,   # Inner layer: b_r = 3.9/6 = 0.65
         'l_theta': 1.0, 'u_theta': 2.0,
-        'nu_lambda': None, 'epsilon_lambda': 2.0,
         'prior_M': None, 'prior_V': None,
         'tau2_y_init': 0.005, 'tau2_q_init': 0.005, 'tau2_r_init': 0.005, 'g_y_init': 0.00009, 'g_q_init': 0.00009, 'g_r_init': 0.00009,
         'theta_y_init': 1.0, 'theta_q_init': 1.0, 'theta_r_init': 1.0,
@@ -752,7 +760,6 @@ def create_config_D2_L1(p: Optional[int] = None, seed: Optional[int] = None, **k
         'alpha1_tau2': 0.001, 'alpha2_tau2': 0.001,
         'beta1_g': 3/2, 'beta2_g': 3.9, 'l_g': 1.0, 'u_g': 2.0,
         'gamma1_theta': 1.5, 'gamma2_theta': 3.9, 'l_theta': 1.0, 'u_theta': 2.0,
-        'nu_lambda': None, 'epsilon_lambda': 2.0,
         'prior_M': None, 'prior_V': None,
         'tau2_y_init': 0.005, 'g_y_init': 0.00009, 'theta_y_init': np.ones(2),
         'W_init': None, 'M_init': None, 'V_init': None, 'Lambda_init': None,
@@ -793,7 +800,6 @@ def create_config_D2_L2(p: Optional[int] = None, seed: Optional[int] = None, **k
         'gamma1_theta': 1.5,
         'gamma2_theta_y': 3.9, 'gamma2_theta_q': 3.9/3,
         'l_theta': 1.0, 'u_theta': 2.0,
-        'nu_lambda': None, 'epsilon_lambda': 2.0,
         'prior_M': None, 'prior_V': None,
         'tau2_y_init': 0.005, 'tau2_q_init': 0.005, 'g_y_init': 0.00009, 'g_q_init': 0.00009,
         'theta_y_init': np.ones(2), 'theta_q_init': np.ones(2),
@@ -835,7 +841,6 @@ def create_config_D2_L3(p: Optional[int] = None, seed: Optional[int] = None, **k
         'gamma1_theta': 1.5,
         'gamma2_theta_y': 3.9, 'gamma2_theta_q': 3.9/3, 'gamma2_theta_r': 3.9/6,
         'l_theta': 1.0, 'u_theta': 2.0,
-        'nu_lambda': None, 'epsilon_lambda': 2.0,
         'prior_M': None, 'prior_V': None,
         'tau2_y_init': 0.005, 'tau2_q_init': 0.005, 'tau2_r_init': 0.005, 'g_y_init': 0.00009, 'g_q_init': 0.00009, 'g_r_init': 0.00009,
         'theta_y_init': np.ones(2), 'theta_q_init': np.ones(2), 'theta_r_init': np.ones(2),
@@ -879,7 +884,6 @@ def create_config_D3_L1(p: Optional[int] = None, seed: Optional[int] = None, **k
         'alpha1_tau2': 1.0, 'alpha2_tau2': 1000.0,
         'beta1_g': 0.01, 'beta2_g': 0.005, 'l_g': 1.0, 'u_g': 2.0,
         'gamma1_theta': 1.5, 'gamma2_theta': 3.9, 'l_theta': 1.0, 'u_theta': 2.0,
-        'nu_lambda': None, 'epsilon_lambda': 2.0,
         'prior_M': None, 'prior_V': None,
         'tau2_y_init': 0.005, 'g_y_init': 0.00009, 'theta_y_init': np.ones(3),
         'W_init': None, 'M_init': None, 'V_init': None, 'Lambda_init': None,
@@ -920,7 +924,6 @@ def create_config_D3_L2(p: Optional[int] = None, seed: Optional[int] = None, **k
         'gamma1_theta': 1.5,
         'gamma2_theta_y': 3.9, 'gamma2_theta_q': 3.9/3,
         'l_theta': 1.0, 'u_theta': 2.0,
-        'nu_lambda': None, 'epsilon_lambda': 2.0,
         'prior_M': None, 'prior_V': None,
         'tau2_y_init': 0.005, 'tau2_q_init': 0.005, 'g_y_init': 0.00009, 'g_q_init': 0.00009,
         'theta_y_init': np.ones(3), 'theta_q_init': np.ones(3),
@@ -962,7 +965,6 @@ def create_config_D3_L3(p: Optional[int] = None, seed: Optional[int] = None, **k
         'gamma1_theta': 1.5,
         'gamma2_theta_y': 3.9, 'gamma2_theta_q': 3.9/3, 'gamma2_theta_r': 3.9/6,
         'l_theta': 1.0, 'u_theta': 2.0,
-        'nu_lambda': None, 'epsilon_lambda': 2.0,
         'prior_M': None, 'prior_V': None,
         'tau2_y_init': 0.005, 'tau2_q_init': 0.005, 'tau2_r_init': 0.005, 'g_y_init': 0.00009, 'g_q_init': 0.00009, 'g_r_init': 0.00009,
         'theta_y_init': np.ones(3), 'theta_q_init': np.ones(3), 'theta_r_init': np.ones(3),
@@ -996,7 +998,6 @@ def create_config_D5_L1(**kwargs) -> dict:
         'alpha1_tau2': 1.0, 'alpha2_tau2': 1000.0,
         'beta1_g': 0.01, 'beta2_g': 0.005, 'l_g': 1.0, 'u_g': 2.0,
         'gamma1_theta': 1.5, 'gamma2_theta': 3.9, 'l_theta': 1.0, 'u_theta': 2.0,
-        'nu_lambda': None, 'epsilon_lambda': 2.0,
         'prior_M': None, 'prior_V': None,
         'tau2_y_init': 0.005, 'g_y_init': 0.00009, 'theta_y_init': np.ones(5),
     }
@@ -1017,7 +1018,6 @@ def create_config_D5_L2(**kwargs) -> dict:
         'gamma1_theta': 1.5,
         'gamma2_theta_y': 3.9, 'gamma2_theta_q': 3.9/3,
         'l_theta': 1.0, 'u_theta': 2.0,
-        'nu_lambda': None, 'epsilon_lambda': 2.0,
         'prior_M': None, 'prior_V': None,
         'tau2_y_init': 0.005, 'tau2_q_init': 0.005, 'g_y_init': 0.00009, 'g_q_init': 0.00009,
         'theta_y_init': np.ones(5), 'theta_q_init': np.ones(5),
@@ -1039,7 +1039,6 @@ def create_config_D5_L3(**kwargs) -> dict:
         'gamma1_theta': 1.5,
         'gamma2_theta_y': 3.9, 'gamma2_theta_q': 3.9/3, 'gamma2_theta_r': 3.9/6,
         'l_theta': 1.0, 'u_theta': 2.0,
-        'nu_lambda': None, 'epsilon_lambda': 2.0,
         'prior_M': None, 'prior_V': None,
         'tau2_y_init': 0.005, 'tau2_q_init': 0.005, 'tau2_r_init': 0.005, 'g_y_init': 0.00009, 'g_q_init': 0.00009, 'g_r_init': 0.00009,
         'theta_y_init': np.ones(5), 'theta_q_init': np.ones(5), 'theta_r_init': np.ones(5),
@@ -1417,14 +1416,14 @@ def run_multichain_analysis(
     # ========================================================================
     # PRIOR HYPERPARAMETERS - TAU2 (observation noise)
     # ========================================================================
-    alpha1_tau2: float = 1.0,      # InvGamma shape
-    alpha2_tau2: float = 1000.0,   # InvGamma scale
+    alpha1_tau2: float = settings.TAU2_ALPHA1,      # InvGamma shape
+    alpha2_tau2: float = settings.TAU2_ALPHA2,   # InvGamma scale
     
     # ========================================================================
     # PRIOR HYPERPARAMETERS - G (nugget)
     # ========================================================================
-    beta1_g: float = 0.01,         # Gamma shape
-    beta2_g: float = 0.005,        # Gamma rate
+    beta1_g: float = settings.GAMMA_SHAPE,         # Gamma shape
+    beta2_g: float = settings.GAMMA_RATE_G_AND_THETA_Y,        # Gamma rate
     l_g: float = 1.0,              # MH proposal lower multiplier
     u_g: float = 2.0,              # MH proposal upper multiplier
     
@@ -1444,9 +1443,6 @@ def run_multichain_analysis(
     # ========================================================================
     # PRIOR HYPERPARAMETERS - LAMBDA (Matrix Langevin concentration)
     # ========================================================================
-    nu_lambda: Optional[np.ndarray] = None,  # Compatibility placeholder; current Gibbs samplers draw from Gamma(5/2, 10/3)
-    epsilon_lambda: float = 2.0,             # Minimum threshold
-    max_iter_lambda: int = 1000,             # Max iterations for elliptical slice
     
     # ========================================================================
     # PRIOR PARAMETERS - M and V (Matrix Langevin)
@@ -1500,152 +1496,24 @@ def run_multichain_analysis(
     diagnostics_ci: float = 0.95,
     diagnostics_use_projection_for_W: bool = False,
     diagnostics_r_home: Optional[str] = None,
-    diagnostics_parameters: Optional[List[str]] = None
+    diagnostics_parameters: Optional[List[str]] = None,
+    sample_predictive_responses: bool = False,
+    predictive_seed: int = 42,
+    lambda_sampler: str = "slice_laplace",
+    sampler_options: Optional[Dict] = None,
+    marginal_predictive: bool = False,
+    marginal_predictive_pool_chains: bool = False,
+    marginal_predictive_dpi: int = 600,
+    marginal_predictive_save_plots: Optional[bool] = None,
+    standardize_x: bool = False,
+    standardize_y: bool = False,
+    save_metric_plots: Optional[bool] = None,
 ):
-    """
-    Run complete multi-chain Gibbs sampling analysis with full diagnostic suite.
+    """Sample model parameters; the runners create reports from retained states."""
     
-    This function exposes ALL hyperparameters for complete user control.
-    
-    Args:
-        ====================================================================
-        DATA:
-        ====================================================================
-        Y_train: Training responses (n_train,)
-        X_train: Training inputs (n_train, p)
-        Y_test: Test responses (n_test,)
-        X_test: Test inputs (n_test, p)
-        
-        ====================================================================
-        MODEL SPECIFICATION:
-        ====================================================================
-        D: Reduced dimension (1, 2, 3, 5, ...)
-        layer: Number of layers (1, 2, or 3)
-            1-Layer: X → Z → Y
-            2-Layer: X → Z → Q → Y
-            3-Layer: X → Z → R → Q → Y
-        
-        ====================================================================
-        MCMC SETTINGS:
-        ====================================================================
-        n_chains: Number of independent MCMC chains
-        n_iterations: Total iterations per chain
-        burn_in: Burn-in period (discarded)
-        thin: Thinning interval (keep every thin-th sample)
-        
-        ====================================================================
-        ESTIMATION OPTIONS:
-        ====================================================================
-        use_mle_tau2: Use MLE for τ² (faster than MCMC)
-        use_mle_g: Use MLE for g (faster)
-        use_mle_theta: Use MLE for θ (faster)
-        use_mle_all: Use MLE for all hyperparameters (overrides above)
-        use_tf_gradients: Use TensorFlow for W gradients (faster)
-        
-        ====================================================================
-        HMC PARAMETERS (for W sampling on Stiefel manifold):
-        ====================================================================
-        eps_hmc: Step size for leapfrog integration (default: 0.09)
-        T_step_hmc: Number of leapfrog steps (default: 15)
-        M_hmc: Number of HMC samples to generate (default: 1)
-        
-        ====================================================================
-        PRIOR HYPERPARAMETERS:
-        ====================================================================
-        
-        For τ² (observation noise):
-            alpha1_tau2: Inverse-Gamma shape parameter (default: 1.0)
-            alpha2_tau2: Inverse-Gamma scale parameter (default: 1000.0)
-            Prior: τ² ~ InvGamma(α₁, α₂)
-        
-        For g (nugget):
-            beta1_g: Gamma shape parameter (default: 0.01)
-            beta2_g: Gamma rate parameter (default: 0.005)
-            l_g, u_g: MH proposal bounds [l*g/u, u*g/l] (default: 1.0, 2.0)
-            Prior: g ~ Gamma(β₁, β₂)
-        
-        For θ (lengthscale):
-            gamma1_theta: Gamma shape parameter (default: 1.5, i.e., 3/2)
-            gamma2_theta: Gamma rate for 1-layer (default: 3.9)
-            gamma2_theta_y: Gamma rate for outer layer Y (default: 3.9)
-            gamma2_theta_q: Gamma rate for middle layer Q (default: 3.9/3 = 1.3)
-            gamma2_theta_r: Gamma rate for inner layer R (default: 3.9/6 = 0.65)
-            l_theta, u_theta: MH proposal bounds (default: 1.0, 2.0)
-            Prior: θ ~ Gamma(3/2, b) with layer-specific rates b
-            Hierarchical structure: b_r < b_q < b_y
-        
-        For Λ (Matrix Langevin concentration):
-            nu_lambda: Compatibility placeholder (currently not used by full-model wrappers)
-                Active implementation in Gibbs samplers draws per-iteration prior values from Gamma(5/2, 10/3).
-            epsilon_lambda: Minimum threshold (default: 2.0)
-            max_iter_lambda: Max iterations for elliptical slice (default: 1000)
-        
-        ====================================================================
-        INITIALIZATION VALUES:
-        ====================================================================
-        W_init: Initial projection matrix (p, D) - uses random if None
-        M_init, V_init, Lambda_init: Optional initial matrix Langevin factors
-        mv_sampler: Backend for posterior M/V Gibbs updates.
-            - 'python': local Python implementation (default)
-            - 'rstiefel': R rstiefel::rmf.matrix.gibbs via rpy2
-        rstiefel_rscol: Optional number of columns to update simultaneously in rstiefel
-        tau2_y_init: Initial τ² for Y layer (default: 0.005)
-        g_y_init: Initial g for Y layer (default: 0.00009)
-        theta_y_init: Initial θ for Y layer (default: 1.0 / ones(D))
-        tau2_init, g_init, theta_init: Backward-compatible aliases for Y-layer initials
-        
-        For multi-layer models:
-            tau2_q_init, tau2_r_init: Initial τ² for latent layers (default: 0.005)
-            g_q_init, g_r_init: Initial nuggets for latent layers (default: 0.00009)
-            theta_q_init, theta_r_init: Initial lengthscales for latent layers (default: 1.0)
-            Q_init: Initial latent Q (2/3-layer)
-            R_init: Initial latent R (3-layer)
-        
-        ====================================================================
-        OUTPUT:
-        ====================================================================
-        output_dir: Directory for diagnostic plots
-        save_samples: Save MCMC samples to file
-        save_plots: Save diagnostic plots
-        verbose: Print progress
-        
-        Optional coda diagnostics (via rpy2 + R package coda):
-            compute_parameter_diagnostics: Compute post-sampling diagnostics for parameters
-            diagnostics_burn: Burn-in for diagnostics (default: burn_in)
-            diagnostics_ci: CI level for summary table (default: 0.95)
-            diagnostics_use_projection_for_W: For W, analyze W W^T instead of W entries
-            diagnostics_r_home: Explicit R home path (if needed by rpy2)
-            diagnostics_parameters: Specific parameters to analyze
-        
-    Returns:
-        Dictionary with:
-            - chains_samples: All MCMC samples per chain
-            - chains_metrics: Performance metrics per chain
-              (includes scalar metrics and per-iteration metric arrays)
-            - convergence: R-hat and Heidelberg-Welch diagnostics
-            - metrics_summary: Mean, median, std, CI for all metrics
-            - parameter_diagnostics: Optional coda diagnostics (summary, heidel/ESS, rhat)
-            - computation_times: Time per chain
-    
-    Example:
-        >>> from Data_generation import generate_case1_1d
-        >>> data = generate_case1_1d(n=200, seed=42)
-        >>> results = run_multichain_analysis(
-        ...     Y_train=data['y_train'],
-        ...     X_train=data['X_train'],
-        ...     Y_test=data['y_test'],
-        ...     X_test=data['X_test'],
-        ...     D=1,
-        ...     layer=2,
-        ...     n_chains=3,
-        ...     n_iterations=2000,
-        ...     burn_in=500,
-        ...     use_mle_all=True,
-        ...     eps_hmc=0.001,
-        ...     T_step_hmc=17
-        ... )
-    """
-    
+    if lambda_sampler not in LAMBDA_SAMPLERS:
+        raise ValueError(f"lambda_sampler must be one of {LAMBDA_SAMPLERS}.")
+
     if verbose:
         print("="*70)
         print("MULTI-CHAIN GIBBS SAMPLER FOR BAYESIAN DIMENSIONALITY REDUCTION")
@@ -1668,7 +1536,7 @@ def run_multichain_analysis(
         print(f"  Iterations per chain: {n_iterations}")
         print(f"  Burn-in: {burn_in}")
         print(f"  Thinning: {thin}")
-        print(f"  Saved samples per chain: {(n_iterations - burn_in) // thin}")
+        print(f"  Saved samples per chain: {(n_iterations // thin) - burn_in}")
         
         print(f"\n{'ESTIMATION METHOD':-^70}")
         if use_mle_all:
@@ -1679,6 +1547,7 @@ def run_multichain_analysis(
             print(f"  theta: {'MLE' if use_mle_theta else 'MCMC'}")
         print(f"  W gradients: {'TensorFlow' if use_tf_gradients else 'NumPy analytical'}")
         print(f"  M/V sampler: {mv_sampler}" + (f" (rstiefel rscol={rstiefel_rscol})" if rstiefel_rscol else ""))
+        print(f"  Lambda sampler: {lambda_sampler if variant is None else 'not applicable'}")
         
         print(f"\n{'HMC PARAMETERS':-^70}")
         print(f"  Step size (eps): {eps_hmc}")
@@ -1689,10 +1558,23 @@ def run_multichain_analysis(
         print(f"  tau2 ~ InvGamma({alpha1_tau2}, {alpha2_tau2})")
         print(f"  g ~ Gamma({beta1_g}, {beta2_g}) with MH bounds [{l_g}, {u_g}]")
         print(f"  theta ~ Gamma({gamma1_theta}, {gamma2_theta:.4f}) with MH bounds [{l_theta}, {u_theta}]")
-        print("  Lambda prior draws: Gamma(5/2, 10/3)")
-        print(f"  Lambda slice threshold epsilon: {epsilon_lambda}")
+        lambda_prior = dict(sampler_options or {})
+        print(f"  Lambda prior: Gamma(shape={lambda_prior.get('lambda_b1', settings.LAMBDA_GAMMA_SHAPE)}, "
+              f"rate={lambda_prior.get('lambda_b2', settings.LAMBDA_GAMMA_RATE)})")
+        if lambda_sampler == "slice_laplace":
+            print("  Lambda support: lambda_1 > ... > lambda_D > 0; Laplace normalizer")
         
         print("="*70)
+
+    # Fit only on training observations; test responses remain in original units.
+    standardization=DataStandardization.fit(
+        X_train,Y_train,standardize_x=standardize_x,standardize_y=standardize_y)
+    original_X_test=np.asarray(X_test).copy()
+    if standardize_x:
+        X_train=standardization.transform_x(X_train)
+        X_test=standardization.transform_x(X_test)
+    if standardize_y:
+        Y_train=standardization.transform_y(Y_train)
 
     # Backward-compatible alias resolution for initialization parameters
     effective_tau2_y_init = tau2_y_init if tau2_init is None else float(tau2_init)
@@ -1701,6 +1583,16 @@ def run_multichain_analysis(
     effective_g_y_init = g_y_init if g_init is None else float(g_init)
     effective_theta_y_init = theta_y_init if theta_init is None else theta_init
     
+    full_sampler_options = {
+        "eps_hmc": eps_hmc, "T_step_hmc": T_step_hmc, "M_hmc": M_hmc,
+        "alpha1_tau2": alpha1_tau2, "alpha2_tau2": alpha2_tau2,
+        "beta1_g": beta1_g, "beta2_g": beta2_g,
+        "gamma1_theta": gamma1_theta, "gamma2_theta": gamma2_theta,
+        "gamma2_theta_y": gamma2_theta_y, "gamma2_theta_q": gamma2_theta_q,
+        "gamma2_theta_r": gamma2_theta_r, "l_g": l_g, "u_g": u_g,
+        **dict(sampler_options or {}),
+    }
+
     # Select and configure sampler
     # Check if using Layer 1 variants
     if variant is not None and layer == 1:
@@ -1760,7 +1652,8 @@ def run_multichain_analysis(
             g_y_init=effective_g_y_init,
             g_q_init=g_q_init,
             theta_y_init=effective_theta_y_init,
-            theta_q_init=theta_q_init
+            theta_q_init=theta_q_init,
+            Q_init=Q_init
         )
     # Check if using Layer 3 variants
     elif variant is not None and layer == 3:
@@ -1796,7 +1689,8 @@ def run_multichain_analysis(
             g_r_init=g_r_init,
             theta_y_init=effective_theta_y_init,
             theta_q_init=theta_q_init,
-            theta_r_init=theta_r_init
+            theta_r_init=theta_r_init,
+            Q_init=Q_init, R_init=R_init
         )
     elif D == 1:
         multichain = MultiChainSampler_D1(
@@ -1834,7 +1728,9 @@ def run_multichain_analysis(
             g_init=g_init,
             theta_init=theta_init,
             mv_sampler=mv_sampler,
-            rstiefel_rscol=rstiefel_rscol
+            rstiefel_rscol=rstiefel_rscol,
+            lambda_sampler=lambda_sampler,
+            sampler_options=full_sampler_options,
         )
     else:  # D > 1
         multichain = MultiChainSampler_Dgeneral(
@@ -1873,197 +1769,32 @@ def run_multichain_analysis(
             g_init=g_init,
             theta_init=theta_init,
             mv_sampler=mv_sampler,
-            rstiefel_rscol=rstiefel_rscol
+            rstiefel_rscol=rstiefel_rscol,
+            lambda_sampler=lambda_sampler,
+            sampler_options=full_sampler_options,
         )
     
+    # The common reporting pipeline handles predictions/diagnostics once.
+    multichain.sampling_only = True
+    multichain.input_dimension = X_train.shape[1]
+    multichain.checkpoint_dir = Path(output_dir) if save_samples else None
     # Run chains
+    multichain.response_mean=standardization.y_mean
+    multichain.response_scale=standardization.y_scale
     results = multichain.run_chains(Y_train, X_train, Y_test, X_test, verbose=verbose)
-    
-    # Optional coda diagnostics for model parameters (including matrix-valued W)
-    if compute_parameter_diagnostics:
-        diag_burn = burn_in if diagnostics_burn is None else diagnostics_burn
-        try:
-            results['parameter_diagnostics'] = compute_multichain_parameter_diagnostics(
-                chains=results['chains_samples'],
-                burn=diag_burn,
-                ci=diagnostics_ci,
-                use_projection_for_W=diagnostics_use_projection_for_W,
-                r_home=diagnostics_r_home,
-                parameters=diagnostics_parameters
-            )
-            if verbose:
-                analyzed = ", ".join(results['parameter_diagnostics'].keys())
-                print(f"\nComputed coda diagnostics for: {analyzed}")
-        except Exception as exc:
-            results['parameter_diagnostics_error'] = str(exc)
-            if verbose:
-                print(f"\nWarning: parameter diagnostics skipped ({exc})")
-    
-    # Create diagnostic plots
-    if save_plots:
-        if verbose:
-            print(f"\nCreating diagnostic plots in: {output_dir}")
-        
-        os.makedirs(output_dir, exist_ok=True)
-        multichain.create_all_diagnostics(output_dir=output_dir)
-    
-    # Save samples
-    if save_samples:
-        import pickle
-        os.makedirs(output_dir, exist_ok=True)
-        with open(f"{output_dir}/mcmc_samples.pkl", "wb") as f:
-            pickle.dump(results, f)
-        if verbose:
-            print(f"Samples saved to: {output_dir}/mcmc_samples.pkl")
-    
-    # Print summary
-    if verbose:
-        print("\n" + "="*70)
-        print("RESULTS SUMMARY")
-        print("="*70)
-        
-        print(f"\n{'CONVERGENCE DIAGNOSTICS':-^70}")
-        conv = results['convergence']
-        for key, val in conv.items():
-            if 'r_hat' in key:
-                status = "✓ Excellent" if val < 1.05 else "✓ Good" if val < 1.1 else "⚠ Check" if val < 1.2 else "✗ Poor"
-                print(f"  {key:<20} {val:8.4f}  {status}")
-        
-        print(f"\n{'PERFORMANCE METRICS':-^70}")
-        print(f"{'Metric':<12} {'Mean':<10} {'Median':<10} {'Std':<10} {'95% CI':<20}")
-        print("-"*70)
-        for metric_name, metric_vals in results['metrics_summary'].items():
-            print(f"{metric_name.upper():<12} "
-                  f"{metric_vals['mean']:>9.4f} "
-                  f"{metric_vals['median']:>9.4f} "
-                  f"{metric_vals['std']:>9.4f} "
-                  f"[{metric_vals['ci_lower']:>6.3f}, {metric_vals['ci_upper']:>6.3f}]")
-        
-        print(f"\n{'COMPUTATION TIME':-^70}")
-        for i, t in enumerate(results['computation_times']):
-            print(f"  Chain {i+1}: {t:.2f}s")
-        print(f"  Total: {sum(results['computation_times']):.2f}s")
-        print(f"  Average per chain: {np.mean(results['computation_times']):.2f}s")
-        
-        print("\n" + "="*70)
-        print("✅ Analysis complete!")
-        print("="*70)
-    
+    results['data_standardization']=standardization.as_dict()
+    results['prediction_test_data']={
+        'y_test':np.asarray(Y_test).reshape(-1).copy(),'X_test':original_X_test,
+    }
+    results['lambda_sampler'] = lambda_sampler if variant is None else 'not_applicable'
+    results['crps_convention'] = 'positive_crps_lower_is_better'
+    results['postprocessing_complete'] = False
+    results['sampling_complete'] = True
     return results
+
 
 
 # =============================================================================
 # EXAMPLE USAGE
 # =============================================================================
 
-if __name__ == "__main__":
-    print("="*70)
-    print("EXAMPLE: Using Configuration Functions")
-    print("="*70)
-    print("\nThree ways to configure the sampler:")
-    print("1. Use preset config functions")
-    print("2. Use get_config_for() with overrides")
-    print("3. Specify all parameters manually")
-    print("="*70)
-    
-    # ==========================================================================
-    # Example 1: Using Preset Config (D=1, Layer=1)
-    # ==========================================================================
-    print("\n" + "="*70)
-    print("Example 1: D=1, Layer=1 using create_config_D1_L1()")
-    print("="*70)
-    
-    data = generate_case1_1d(n=100, seed=42)
-    
-    # Get preset configuration and override some values
-    config = create_config_D1_L1(
-        n_iterations=10,  # Short for demo
-        burn_in=2,
-        use_mle_all=True,
-        output_dir='./example1_D1_L1',
-        verbose=True
-    )
-    
-    results_ex1 = run_multichain_analysis(
-        Y_train=data['y_train'],
-        X_train=data['X_train'],
-        Y_test=data['y_test'],
-        X_test=data['X_test'],
-        **config
-    )
-    
-    # ==========================================================================
-    # Example 2: Using get_config_for() (D=2, Layer=2)
-    # ==========================================================================
-    print("\n" + "="*70)
-    print("Example 2: D=2, Layer=2 using get_config_for()")
-    print("="*70)
-    
-    data2 = generate_case1_2d(n=100, seed=42)
-    
-    # Use convenient wrapper function
-    config2 = get_config_for(
-        D=2, layer=2,
-        n_iterations=10,
-        use_mle_all=True,
-        output_dir='./example2_D2_L2',
-        verbose=True
-    )
-    
-    results_ex2 = run_multichain_analysis(
-        Y_train=data2['y_train'],
-        X_train=data2['X_train'],
-        Y_test=data2['y_test'],
-        X_test=data2['X_test'],
-        **config2
-    )
-    
-    # ==========================================================================
-    # Example 3: Manual Configuration (D=3, Layer=1)
-    # ==========================================================================
-    print("\n" + "="*70)
-    print("Example 3: D=3, Layer=1 with manual configuration")
-    print("="*70)
-    
-    # Generate D=3 data
-    np.random.seed(42)
-    n, p = 100, 5
-    X_train = np.random.randn(n, p)
-    X_test = np.random.randn(20, p)
-    W_true = np.random.randn(p, 3)
-    W_true, _ = np.linalg.qr(W_true)
-    Y_train = np.sin((X_train @ W_true).sum(axis=1)) + 0.1 * np.random.randn(n)
-    Y_test = np.sin((X_test @ W_true).sum(axis=1)) + 0.1 * np.random.randn(20)
-    
-    # Use preset config
-    config3 = create_config_D3_L1(
-        n_iterations=10,
-        use_mle_all=True,
-        output_dir='./example3_D3_L1',
-        verbose=True
-    )
-    
-    results_ex3 = run_multichain_analysis(
-        Y_train=Y_train,
-        X_train=X_train,
-        Y_test=Y_test,
-        X_test=X_test,
-        **config3
-    )
-    
-    # ==========================================================================
-    # Summary
-    # ==========================================================================
-    print("\n" + "="*70)
-    print("EXAMPLES COMPLETE")
-    print("="*70)
-    print("\nAvailable preset configurations:")
-    print("  - D=1: create_config_D1_L1(), create_config_D1_L2(), create_config_D1_L3()")
-    print("  - D=2: create_config_D2_L1(), create_config_D2_L2(), create_config_D2_L3()")
-    print("  - D=3: create_config_D3_L1(), create_config_D3_L2(), create_config_D3_L3()")
-    print("  - D=5: create_config_D5_L1(), create_config_D5_L2(), create_config_D5_L3()")
-    print("\nOr use: get_config_for(D=2, layer=1, **overrides)")
-    print("\nDiagnostic plots saved to:")
-    print("  - ./example1_D1_L1/")
-    print("  - ./example2_D2_L2/")
-    print("  - ./example3_D3_L1/")

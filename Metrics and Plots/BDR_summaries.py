@@ -1,28 +1,29 @@
 """
 Summary-table helpers for BDR runs.
 
-These helpers write two run-level reports:
+These helpers write run-level reports:
 - posterior_parameter_summary.csv/.pdf
 - time_complexity_summary.csv/.pdf
+- chain_metrics_summary.csv/.pdf
+- normal_predictive_metrics.csv/.pdf (optional)
+- normal_predictive_chain_metrics_summary.csv/.pdf (optional)
 """
 
 from __future__ import annotations
 
 import csv
+import json
 import math
 import textwrap
 from pathlib import Path
+from run_artifacts import artifact_path, find_artifact
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 import numpy as np
-
-try:
-    from scipy.stats import ks_2samp
-except Exception:  # pragma: no cover - scipy is expected, but keep reports robust.
-    ks_2samp = None
-
+from BDR_metrics import compute_chain_metrics_summary, positive_crps_results
+from sampling_timing import write_sampling_timing, sampling_time_summary
 
 PARAMETER_SUMMARY_COLUMNS = [
     "parameter",
@@ -49,6 +50,18 @@ COMPLEXITY_COLUMNS = [
     "notes",
 ]
 
+CHAIN_METRIC_SUMMARY_COLUMNS = [
+    "chain",
+    "metric",
+    "n_samples",
+    "n_finite",
+    "mean",
+    "median",
+    "sd",
+    "2.5%",
+    "97.5%",
+]
+
 METRIC_COMPARISON_COLUMNS = [
     "model",
     "data_case",
@@ -58,6 +71,7 @@ METRIC_COMPARISON_COLUMNS = [
     "posterior_D",
     "layer",
     "variant",
+    "TC(mins)",
     "RMSPE",
     "NSME",
     "CRPS",
@@ -102,7 +116,10 @@ METRIC_MEAN_FIELDS = [
     ("Score", "score_mean"),
 ]
 
+METRIC_PLOT_FIELDS = [("TC(sec)","tc_seconds"),*METRIC_MEAN_FIELDS]
+
 METRIC_BOXPLOT_COLORS = {
+    "TC(sec)": "lightblue",
     "RMSPE": "skyblue",
     "NSME": "lightgreen",
     "CRPS": "salmon",
@@ -278,21 +295,10 @@ def _rhat_by_component(component_matrices: Sequence[np.ndarray]) -> np.ndarray:
 
 
 def _stationarity_test(values: np.ndarray, alpha: float = 0.05) -> Tuple[str, float]:
-    x = _finite_values(values)
-    if x.size < 8:
-        return "", np.nan
-    if np.allclose(x, x[0]):
-        return "passed", 1.0
-    if ks_2samp is None:
-        return "", np.nan
-
-    half = x.size // 2
-    if half < 4 or x.size - half < 4:
-        return "", np.nan
-
-    result = ks_2samp(x[:half], x[half:])
-    pvalue = float(result.pvalue)
-    return ("passed" if pvalue > alpha else "failed"), pvalue
+    # A comparison of two halves is not the Heidelberger-Welch test. Legacy
+    # tables use supplied coda diagnostics below, or leave these unavailable.
+    # The combined parameter/timing tables run coda through Rscript directly.
+    return "", np.nan
 
 
 def _coda_lookup(results: Mapping[str, Any]) -> Tuple[Dict[Tuple[str, str, int], Dict[str, Any]], Dict[Tuple[str, str], float]]:
@@ -596,6 +602,16 @@ def build_time_complexity_summary(
 
     for parameter in parameters:
         complexity = complexity_by_parameter[parameter]
+        if parameter == "Lambda" and config.get("lambda_sampler") == "slice_laplace":
+            per_sample = "O(p*D^2 + D*E_lambda*D^2)"
+            complexity = {
+                "sampling_step": "coordinate-wise stepping-out/shrinkage slice (Laplace normalizer)",
+                "per_sample_complexity": per_sample,
+                "per_iteration_complexity": per_sample,
+                "overall_time_complexity": f"O({n_chains}*{n_iterations}*(p*D^2 + D*E_lambda*D^2))",
+                "notes": "E_lambda is the mean number of target evaluations per coordinate; "
+                         "Gamma shape=5/2, rate=10/3; lambda_1 > ... > lambda_D > 0.",
+            }
         rows.append({
             "scope": "parameter",
             "parameter": parameter,
@@ -610,6 +626,7 @@ def build_time_complexity_summary(
 
 
 def write_csv_table(rows: Sequence[Mapping[str, Any]], columns: Sequence[str], path: Path) -> None:
+    path = artifact_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(columns))
@@ -635,6 +652,7 @@ def write_pdf_table(
     rows_per_page: int = 28,
     wrap_width: int = 18,
 ) -> None:
+    path = artifact_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     pages = [rows[i:i + rows_per_page] for i in range(0, len(rows), rows_per_page)] or [[]]
 
@@ -737,6 +755,29 @@ def compact_model_label_for_run(row: Mapping[str, Any]) -> str:
     return f"{dimension_part}-{variant}"
 
 
+def build_chain_metric_rows(model: Mapping[str, Any], results: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """Use each chain's saved scalar metrics and its own total sampling cost.
+
+    These values have the same definition as the average-across-chains table.
+    They are not medians or means of the per-draw metric arrays used in boxes.
+    """
+    metadata = {key: model.get(key, "") for key in (
+        "data_case", "data_dim", "application", "target", "posterior_D", "D",
+        "layer", "variant", "output_dir")}
+    minutes = sampling_time_summary(results)['tc_minutes_per_chain']
+    rows = []
+    for index, values in enumerate(results.get('chains_metrics', [])):
+        row = {**metadata, 'chain': index+1, 'status': 'ok',
+               'tc_minutes': minutes[index] if minutes is not None and index < len(minutes) else None}
+        for label, field in METRIC_MEAN_FIELDS:
+            name = label.lower()
+            value = next((values[key] for key in (name, label, name.upper()) if key in values), None)
+            number = _safe_float(value)
+            row[field] = (abs(number) if label == 'CRPS' else number) if np.isfinite(number) else None
+        rows.append(row)
+    return rows
+
+
 def build_metrics_comparison_rows(rows: Iterable[Mapping[str, Any]]) -> List[Dict[str, Any]]:
     """Build aggregate metric comparison rows from simulation/application CSV rows."""
     comparison_rows: List[Dict[str, Any]] = []
@@ -746,6 +787,7 @@ def build_metrics_comparison_rows(rows: Iterable[Mapping[str, Any]]) -> List[Dic
 
         comparison_row: Dict[str, Any] = {
             "model": model_label_for_run(row),
+            "chain": row.get("chain", ""),
             "data_case": row.get("data_case", ""),
             "data_dim": row.get("data_dim", ""),
             "application": row.get("application", ""),
@@ -753,12 +795,39 @@ def build_metrics_comparison_rows(rows: Iterable[Mapping[str, Any]]) -> List[Dic
             "posterior_D": row.get("posterior_D", row.get("D", "")),
             "layer": row.get("layer", ""),
             "variant": row.get("variant", ""),
+            "TC(mins)": row.get("tc_minutes", ""),
         }
         for label, field in METRIC_MEAN_FIELDS:
             comparison_row[label] = row.get(field, "")
+            if label=='CRPS' and comparison_row[label] not in (None,''):
+                comparison_row[label] = abs(float(comparison_row[label]))
         comparison_rows.append(comparison_row)
 
     return comparison_rows
+
+
+def _tc_plot_values(row):
+    """All raw iteration costs in seconds, from memory or the timing CSV."""
+    seconds=row.get('tc_iteration_seconds')
+    if seconds is None and row.get('tc_iteration_minutes') is not None:
+        try:
+            seconds=np.asarray(row['tc_iteration_minutes'],dtype=float)*60.
+        except (TypeError,ValueError):
+            return []
+    if seconds is None and row.get('output_dir'):
+        path=find_artifact(Path(row['output_dir'])/'iteration_timing.csv')
+        try:
+            with path.open() as stream:
+                seconds=[float(record['parameter_total_seconds']) for record in csv.DictReader(stream)]
+        except (OSError,ValueError,TypeError,KeyError):
+            return []
+    try:
+        values=np.asarray(seconds,dtype=float).reshape(-1)
+        if values.size and np.isfinite(values).all() and np.all(values>=0):
+            return values.tolist()
+    except (TypeError,ValueError):
+        pass
+    return []
 
 
 def write_layer_metric_boxplots(
@@ -776,13 +845,14 @@ def write_layer_metric_boxplots(
         plot_single_layer_by_dimension,
     )
 
-    ok_rows = [row for row in rows if row.get("status") in (None, "", "ok")]
+    ok_rows = [positive_crps_results(row) for row in rows if row.get("status") in (None, "", "ok")]
     output_dir = Path(output_dir)
     plot_dir = output_dir / "metric_boxplots_by_layer"
     plot_dir.mkdir(parents=True, exist_ok=True)
 
     paths: Dict[str, str] = {}
-    for metric_label, field in METRIC_MEAN_FIELDS:
+    for metric_label, field in METRIC_PLOT_FIELDS:
+        metric_name='tc' if metric_label=='TC(sec)' else metric_label.lower()
         score_map: Dict[str, Dict[str, Dict[int, List[float]]]] = {}
         metric_values: List[float] = []
 
@@ -790,13 +860,15 @@ def write_layer_metric_boxplots(
             layer = _as_int_or_none(row.get("layer"))
             if layer is None:
                 continue
-            value = _safe_float(row.get(field))
-            if not np.isfinite(value):
+            values = (_tc_plot_values(row) if metric_label=='TC(sec)'
+                      else [_safe_float(row.get(field))])
+            values = [value for value in values if np.isfinite(value)]
+            if not values:
                 continue
 
             model_label = compact_model_label_for_run(row)
-            score_map.setdefault(model_label, {}).setdefault("all", {}).setdefault(layer, []).append(value)
-            metric_values.append(value)
+            score_map.setdefault(model_label, {}).setdefault("all", {}).setdefault(layer, []).extend(values)
+            metric_values.extend(values)
 
         layers = sorted(
             {
@@ -811,8 +883,8 @@ def write_layer_metric_boxplots(
         layer_names = {layer: f"Layer {layer}" for layer in layers}
 
         if layers:
-            grouped_filename = f"{metric_label.lower()}_layers_grouped_model_boxplot.png"
-            grouped_save_path = plot_dir / grouped_filename
+            grouped_filename = f"{metric_name}_layers_grouped_model_boxplot.png"
+            grouped_save_path = artifact_path(plot_dir / grouped_filename)
             plot_grouped_boxplot_by_dimension(
                 score_map,
                 sample_size="all",
@@ -823,12 +895,12 @@ def write_layer_metric_boxplots(
                 ylim=y_limits,
                 yscale=yscale,
             )
-            paths[f"{metric_label.lower()}_layers_grouped_boxplot_png"] = str(grouped_save_path)
-            paths[f"{metric_label.lower()}_layers_grouped_boxplot_pdf"] = str(grouped_save_path.with_suffix(".pdf"))
+            paths[f"{metric_name}_layers_grouped_boxplot_png"] = str(grouped_save_path)
+            paths[f"{metric_name}_layers_grouped_boxplot_pdf"] = str(grouped_save_path.with_suffix(".pdf"))
 
             if metric_label == "MLPPD":
-                grouped_linear_filename = f"{metric_label.lower()}_layers_grouped_model_boxplot_linear.png"
-                grouped_linear_save_path = plot_dir / grouped_linear_filename
+                grouped_linear_filename = f"{metric_name}_layers_grouped_model_boxplot_linear.png"
+                grouped_linear_save_path = artifact_path(plot_dir / grouped_linear_filename)
                 plot_grouped_boxplot_by_dimension(
                     score_map,
                     sample_size="all",
@@ -839,14 +911,14 @@ def write_layer_metric_boxplots(
                     ylim=y_limits,
                     yscale="linear",
                 )
-                paths[f"{metric_label.lower()}_layers_grouped_linear_boxplot_png"] = str(grouped_linear_save_path)
-                paths[f"{metric_label.lower()}_layers_grouped_linear_boxplot_pdf"] = str(
+                paths[f"{metric_name}_layers_grouped_linear_boxplot_png"] = str(grouped_linear_save_path)
+                paths[f"{metric_name}_layers_grouped_linear_boxplot_pdf"] = str(
                     grouped_linear_save_path.with_suffix(".pdf")
                 )
 
         for layer in layers:
-            filename = f"{metric_label.lower()}_layer{layer}_model_boxplot.png"
-            save_path = plot_dir / filename
+            filename = f"{metric_name}_layer{layer}_model_boxplot.png"
+            save_path = artifact_path(plot_dir / filename)
             plot_single_layer_by_dimension(
                 score_map,
                 sample_size="all",
@@ -858,12 +930,12 @@ def write_layer_metric_boxplots(
                 ylim=y_limits,
                 yscale=yscale,
             )
-            paths[f"{metric_label.lower()}_layer{layer}_boxplot_png"] = str(save_path)
-            paths[f"{metric_label.lower()}_layer{layer}_boxplot_pdf"] = str(save_path.with_suffix(".pdf"))
+            paths[f"{metric_name}_layer{layer}_boxplot_png"] = str(save_path)
+            paths[f"{metric_name}_layer{layer}_boxplot_pdf"] = str(save_path.with_suffix(".pdf"))
 
             if metric_label == "MLPPD":
-                linear_filename = f"{metric_label.lower()}_layer{layer}_model_boxplot_linear.png"
-                linear_save_path = plot_dir / linear_filename
+                linear_filename = f"{metric_name}_layer{layer}_model_boxplot_linear.png"
+                linear_save_path = artifact_path(plot_dir / linear_filename)
                 plot_single_layer_by_dimension(
                     score_map,
                     sample_size="all",
@@ -875,8 +947,8 @@ def write_layer_metric_boxplots(
                     ylim=y_limits,
                     yscale="linear",
                 )
-                paths[f"{metric_label.lower()}_layer{layer}_linear_boxplot_png"] = str(linear_save_path)
-                paths[f"{metric_label.lower()}_layer{layer}_linear_boxplot_pdf"] = str(
+                paths[f"{metric_name}_layer{layer}_linear_boxplot_png"] = str(linear_save_path)
+                paths[f"{metric_name}_layer{layer}_linear_boxplot_pdf"] = str(
                     linear_save_path.with_suffix(".pdf")
                 )
 
@@ -889,19 +961,20 @@ def write_metrics_comparison_tables(
     *,
     write_pdf: bool = True,
 ) -> Dict[str, str]:
-    """Write top-level metric comparison CSV/PDF using publication labels."""
+    """Write average-across-chains and separate per-chain comparison tables."""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    rows = list(rows)
     comparison_rows = build_metrics_comparison_rows(rows)
 
     paths: Dict[str, str] = {}
-    csv_path = output_dir / "metrics_comparison_table.csv"
+    csv_path = artifact_path(output_dir / "metrics_comparison_table.csv")
     write_csv_table(comparison_rows, METRIC_COMPARISON_COLUMNS, csv_path)
     paths["metrics_comparison_table_csv"] = str(csv_path)
 
     if write_pdf:
-        pdf_columns = ["model", "RMSPE", "NSME", "CRPS", "BIC", "MLPPD", "CP", "ALCI", "Score"]
-        pdf_path = output_dir / "metrics_comparison_table.pdf"
+        pdf_columns = ["model", "TC(mins)", "RMSPE", "NSME", "CRPS", "BIC", "MLPPD", "CP", "ALCI", "Score"]
+        pdf_path = artifact_path(output_dir / "metrics_comparison_table.pdf")
         write_pdf_table(
             comparison_rows,
             pdf_columns,
@@ -912,7 +985,57 @@ def write_metrics_comparison_tables(
         )
         paths["metrics_comparison_table_pdf"] = str(pdf_path)
 
+    # Compact chain rows travel with each worker summary, so the batch does not
+    # reload large parameter arrays and never substitutes per-draw summaries.
+    chain_rows: Dict[int, List[Mapping[str, Any]]] = {}
+    for row in rows:
+        if row.get('status') not in (None, '', 'ok'):
+            continue
+        for chain_row in row.get('chain_metric_rows', []):
+            chain = int(chain_row['chain'])
+            chain_rows.setdefault(chain, []).append(chain_row)
+    for chain, values in sorted(chain_rows.items()):
+        comparisons = build_metrics_comparison_rows(values)
+        stem = f'metrics_comparison_table_chain_{chain}'
+        csv_path = artifact_path(output_dir / f'{stem}.csv')
+        columns = [METRIC_COMPARISON_COLUMNS[0], 'chain', *METRIC_COMPARISON_COLUMNS[1:]]
+        write_csv_table(comparisons, columns, csv_path)
+        paths[f'{stem}_csv'] = str(csv_path)
+        if write_pdf:
+            pdf_path = artifact_path(output_dir / f'{stem}.pdf')
+            write_pdf_table(comparisons, pdf_columns, pdf_path,
+                            title=f'Metrics Comparison Table: Chain {chain}',
+                            rows_per_page=24, wrap_width=18)
+            paths[f'{stem}_pdf'] = str(pdf_path)
+
     return paths
+
+
+def build_chain_metrics_summary(results: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """Build one report row per chain and metric from retained metric draws."""
+    results = positive_crps_results(results)
+    summaries = results.get("chains_metrics_summary")
+    if summaries is None:
+        summaries = compute_chain_metrics_summary(results.get("chains_metrics", []))
+
+    rows = []
+    for chain_idx, chain_summary in enumerate(summaries, start=1):
+        for metric_label, _ in METRIC_MEAN_FIELDS:
+            stats = chain_summary.get(metric_label.lower())
+            if stats is None:
+                continue
+            rows.append({
+                "chain": chain_idx,
+                "metric": metric_label,
+                "n_samples": stats["n_samples"],
+                "n_finite": stats["n_finite"],
+                "mean": stats["mean"],
+                "median": stats["median"],
+                "sd": stats["std"],
+                "2.5%": stats["ci_lower"],
+                "97.5%": stats["ci_upper"],
+            })
+    return rows
 
 
 def write_run_summary_tables(
@@ -926,10 +1049,57 @@ def write_run_summary_tables(
     variant: Optional[str] = None,
     write_pdf: bool = True,
 ) -> Dict[str, str]:
-    """Write posterior parameter and complexity summary tables for a run."""
+    """Write posterior parameter, per-chain metric, and complexity tables."""
+    results = positive_crps_results(results)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     paths: Dict[str, str] = {}
+    # Timings remain separate from posterior parameter/diagnostic summaries.
+    paths.update(write_sampling_timing(results, output_dir))
+
+    metric_rows = build_chain_metrics_summary(results)
+    metric_csv = artifact_path(output_dir / "chain_metrics_summary.csv")
+    write_csv_table(metric_rows, CHAIN_METRIC_SUMMARY_COLUMNS, metric_csv)
+    paths["chain_metrics_summary_csv"] = str(metric_csv)
+    if write_pdf:
+        metric_pdf = artifact_path(output_dir / "chain_metrics_summary.pdf")
+        write_pdf_table(
+            metric_rows,
+            CHAIN_METRIC_SUMMARY_COLUMNS,
+            metric_pdf,
+            title="Per-Chain Metric Summary (Retained Draws)",
+            rows_per_page=24,
+        )
+        paths["chain_metrics_summary_pdf"] = str(metric_pdf)
+
+    normal_chains = results.get("normal_predictive_summary", {}).get("chains", [])
+    if normal_chains:
+        normal_rows = []
+        for chain in normal_chains:
+            for label, _ in METRIC_MEAN_FIELDS:
+                if label.lower() in chain["metrics"]:
+                    normal_rows.append({
+                        "chain": chain["chain"],
+                        "metric": label,
+                        "n_samples": chain["n_samples"],
+                        "value": chain["metrics"][label.lower()],
+                    })
+        normal_draw_rows = build_chain_metrics_summary({
+            "chains_metrics_summary": [chain["per_draw_metrics_summary"] for chain in normal_chains],
+        })
+        for basename, rows, columns, title in [
+            ("normal_predictive_metrics", normal_rows, ["chain", "metric", "n_samples", "value"],
+             "Normal Predictive Sampling: Metrics from Collected Draws"),
+            ("normal_predictive_chain_metrics_summary", normal_draw_rows, CHAIN_METRIC_SUMMARY_COLUMNS,
+             "Normal Predictive Sampling: Per-Draw Point-Error Summaries"),
+        ]:
+            csv_path = artifact_path(output_dir / f"{basename}.csv")
+            write_csv_table(rows, columns, csv_path)
+            paths[f"{basename}_csv"] = str(csv_path)
+            if write_pdf:
+                pdf_path = artifact_path(output_dir / f"{basename}.pdf")
+                write_pdf_table(rows, columns, pdf_path, title=title, rows_per_page=24)
+                paths[f"{basename}_pdf"] = str(pdf_path)
 
     complexity_rows = build_time_complexity_summary(
         results,
@@ -942,11 +1112,11 @@ def write_run_summary_tables(
 
     parameter_rows = build_posterior_parameter_summary(results)
     parameter_rows.extend(_complexity_rows_for_parameter_summary(complexity_rows))
-    parameter_csv = output_dir / "posterior_parameter_summary.csv"
+    parameter_csv = artifact_path(output_dir / "posterior_parameter_summary.csv")
     write_csv_table(parameter_rows, PARAMETER_SUMMARY_COLUMNS, parameter_csv)
     paths["posterior_parameter_summary_csv"] = str(parameter_csv)
     if write_pdf:
-        parameter_pdf = output_dir / "posterior_parameter_summary.pdf"
+        parameter_pdf = artifact_path(output_dir / "posterior_parameter_summary.pdf")
         write_pdf_table(
             parameter_rows,
             PARAMETER_SUMMARY_COLUMNS,
@@ -957,11 +1127,14 @@ def write_run_summary_tables(
         )
         paths["posterior_parameter_summary_pdf"] = str(parameter_pdf)
 
-    complexity_csv = output_dir / "time_complexity_summary.csv"
+    from BDR_diagnostic_tables import write_parameter_timing_diagnostics
+    paths.update(write_parameter_timing_diagnostics(results, output_dir, write_pdf=write_pdf))
+
+    complexity_csv = artifact_path(output_dir / "time_complexity_summary.csv")
     write_csv_table(complexity_rows, COMPLEXITY_COLUMNS, complexity_csv)
     paths["time_complexity_summary_csv"] = str(complexity_csv)
     if write_pdf:
-        complexity_pdf = output_dir / "time_complexity_summary.pdf"
+        complexity_pdf = artifact_path(output_dir / "time_complexity_summary.pdf")
         write_pdf_table(
             complexity_rows,
             COMPLEXITY_COLUMNS,

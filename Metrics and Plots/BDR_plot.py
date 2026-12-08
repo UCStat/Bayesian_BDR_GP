@@ -19,6 +19,8 @@ from matplotlib.ticker import ScalarFormatter
 import seaborn as sns
 from scipy.stats import gaussian_kde
 from typing import Any, List, Mapping, Optional, Sequence, Tuple
+from BDR_plot_style import CHAIN_COLORS, FONT_SIZE, apply_figure_style, save_figure
+from BDR_parameter_labels import ALIASES, parameter_axis_label, parameter_symbol
 
 
 def _dimension_sort_key(dimension: Any):
@@ -56,18 +58,9 @@ def _mapping_get(mapping: Mapping, key: Any):
     return mapping.get(key_int)
 
 
-def _save_plot(save_path: Optional[str], dpi: int = 300, bbox_inches: str = 'tight') -> None:
-    """Save the current figure and add a PDF copy for non-PDF outputs."""
-    if not save_path:
-        return
-
-    path = Path(save_path)
-    if path.parent != Path("."):
-        path.parent.mkdir(parents=True, exist_ok=True)
-
-    plt.savefig(path, dpi=dpi, bbox_inches=bbox_inches)
-    if path.suffix.lower() != ".pdf":
-        plt.savefig(path.with_suffix(".pdf"), bbox_inches=bbox_inches)
+def _save_plot(save_path: Optional[str], dpi: int = 300, bbox_inches: str = 'tight', *, fig=None) -> None:
+    """Apply the common presentation and export PNG/PDF copies."""
+    save_figure(plt.gcf() if fig is None else fig, save_path, dpi=dpi)
 
 
 def _finite_plot_values(values: Sequence[Any]) -> np.ndarray:
@@ -149,234 +142,47 @@ def _apply_yaxis_scale(
     _apply_small_value_yaxis_scale(ax, values, ylim=ylim, fontsize=fontsize)
 
 
-def plot_trace(chains: List[np.ndarray], param_name: str, save_path: Optional[str] = None):
-    """
-    Trace plot for multiple chains (handles scalars and vectors).
-    
-    Args:
-        chains: List of chains, each (n_samples,) or (n_samples, D)
-        param_name: Parameter name for title
-        save_path: Path to save figure
-    """
-    fig, ax = plt.subplots(figsize=(12, 6))
-    
-    colors = ['black', 'blue', 'red', 'green', 'purple']
-    
-    # Check if parameter is vector
-    if chains[0].ndim > 1:
-        D = chains[0].shape[1]
-        for d in range(D):
-            for i, chain in enumerate(chains):
-                color = colors[i % len(colors)]
-                ax.plot(chain[:, d], color=color, alpha=0.5, linewidth=0.8,
-                       label=f'Chain {i+1}, dim {d+1}' if i == 0 else '')
-    else:
-        for i, chain in enumerate(chains):
-            color = colors[i % len(colors)]
-            ax.plot(chain, color=color, alpha=0.7, linewidth=0.8, label=f'Chain {i+1}')
-    
-    ax.set_xlabel('Iteration', fontsize=14)
-    ax.set_ylabel(f'{param_name}', fontsize=14)
-    ax.set_title(f'Trace Plot: {param_name}', fontsize=16, fontweight='bold')
-    ax.legend(fontsize=10)
-    ax.grid(True, alpha=0.3)
-    
-    plt.tight_layout()
-    _save_plot(save_path)
-    plt.close()
+def _plot_chain_components(chains, param_name, save_path, *, kind, max_lag=50):
+    """Compatibility overview; automatic diagnostics also save each entry separately."""
+    from BDR_matrix_entry_plots import draw_entry_diagnostic
+    arrays = [np.asarray(values, dtype=float) for values in chains]
+    shape = arrays[0].shape[1:]
+    if any(values.shape[1:] != shape for values in arrays):
+        raise ValueError('Parameter component shapes must match across chains.')
+    components = list(np.ndindex(shape)) if shape else [()]
+    ncols = min(3, len(components))
+    nrows = (len(components)+ncols-1)//ncols
+    fig, axes = plt.subplots(nrows, ncols, squeeze=False, figsize=(10*ncols,7.5*nrows))
+    for ax, index in zip(axes.flat, components):
+        component = [i+1 for i in index] if index else None
+        if (len(components)==1 and ALIASES.get(param_name,param_name) not in ('W','M','V','Q','R','WW^T')
+                and parameter_symbol(param_name) is not None):
+            component = None
+        label = parameter_axis_label(param_name,component)
+        draw_entry_diagnostic(ax, [values[(slice(None),)+index] for values in arrays],
+                              label, kind=kind, max_lag=max_lag)
+    for ax in list(axes.flat)[len(components):]:
+        ax.set_axis_off()
+    _save_plot(save_path, fig=fig)
+    plt.close(fig)
 
 
-def plot_density(chains: List[np.ndarray], param_name: str, save_path: Optional[str] = None):
-    """
-    Density plot with vertical lines for mean and median (handles vectors).
-    
-    Args:
-        chains: List of chains
-        param_name: Parameter name
-        save_path: Path to save figure
-    """
-    # Handle vector parameters
-    if chains[0].ndim > 1:
-        D = chains[0].shape[1]
-        fig, axes = plt.subplots(1, D, figsize=(8*D, 6))
-        if D == 1:
-            axes = [axes]
-        
-        for d in range(D):
-            ax = axes[d]
-            all_samples = np.concatenate([c[:, d] for c in chains])
-            
-            # Histogram
-            ax.hist(all_samples, bins=50, density=True, alpha=0.6, 
-                   color='skyblue', edgecolor='black', label='Histogram')
-            
-            # KDE
-            try:
-                kde = gaussian_kde(all_samples)
-                x_range = np.linspace(all_samples.min(), all_samples.max(), 200)
-                ax.plot(x_range, kde(x_range), color='blue', linewidth=2, label='Density')
-            except:
-                pass
-            
-            # Mean and median
-            mean_val = np.mean(all_samples)
-            median_val = np.median(all_samples)
-            
-            ax.axvline(mean_val, color='red', linestyle='--', linewidth=2, 
-                      label=f'Mean = {mean_val:.4f}')
-            ax.axvline(median_val, color='green', linestyle='-', linewidth=2, 
-                      label=f'Median = {median_val:.4f}')
-            
-            ax.set_xlabel(f'{param_name}[{d+1}]', fontsize=14)
-            ax.set_ylabel('Density', fontsize=14)
-            ax.set_title(f'{param_name}[{d+1}]', fontsize=14, fontweight='bold')
-            ax.legend(fontsize=10)
-            ax.grid(True, alpha=0.3)
-        
-        plt.suptitle(f'Posterior Density: {param_name}', fontsize=16, fontweight='bold')
-        plt.tight_layout()
-        _save_plot(save_path)
-        plt.close()
-    else:
-        # Scalar parameter
-        fig, ax = plt.subplots(figsize=(10, 6))
-        all_samples = np.concatenate(chains)
-        
-        # Histogram
-        ax.hist(all_samples, bins=50, density=True, alpha=0.6, 
-               color='skyblue', edgecolor='black', label='Histogram')
-        
-        # KDE
-        try:
-            kde = gaussian_kde(all_samples)
-            x_range = np.linspace(all_samples.min(), all_samples.max(), 200)
-            ax.plot(x_range, kde(x_range), color='blue', linewidth=2, label='Density')
-        except:
-            pass
-        
-        # Mean and median
-        mean_val = np.mean(all_samples)
-        median_val = np.median(all_samples)
-        
-        ax.axvline(mean_val, color='red', linestyle='--', linewidth=2, 
-                  label=f'Mean = {mean_val:.4f}')
-        ax.axvline(median_val, color='green', linestyle='-', linewidth=2, 
-                  label=f'Median = {median_val:.4f}')
-        
-        ax.set_xlabel(param_name, fontsize=14)
-        ax.set_ylabel('Density', fontsize=14)
-        ax.set_title(f'Posterior Density: {param_name}', fontsize=16, fontweight='bold')
-        ax.legend(fontsize=10)
-        ax.grid(True, alpha=0.3)
-        
-        plt.tight_layout()
-        _save_plot(save_path)
-        plt.close()
+def plot_trace(chains, param_name, save_path=None):
+    _plot_chain_components(chains, param_name, save_path, kind='trace')
 
 
-def plot_histogram(chains: List[np.ndarray], param_name: str, save_path: Optional[str] = None):
-    """
-    Histogram plot for parameter (handles vectors).
-    
-    Args:
-        chains: List of chains
-        param_name: Parameter name
-        save_path: Path to save
-    """
-    fig, ax = plt.subplots(figsize=(10, 6))
-    
-    if chains[0].ndim > 1:
-        # For vectors, plot all dimensions
-        D = chains[0].shape[1]
-        all_samples = np.concatenate(chains, axis=0)
-        
-        for d in range(D):
-            ax.hist(all_samples[:, d], bins=30, alpha=0.5, 
-                   label=f'Dimension {d+1}', edgecolor='black')
-    else:
-        all_samples = np.concatenate(chains)
-        ax.hist(all_samples, bins=50, alpha=0.7, color='steelblue', edgecolor='black')
-    
-    ax.set_xlabel(param_name, fontsize=14)
-    ax.set_ylabel('Frequency', fontsize=14)
-    ax.set_title(f'Histogram: {param_name}', fontsize=16, fontweight='bold')
-    if chains[0].ndim > 1:
-        ax.legend(fontsize=10)
-    ax.grid(True, alpha=0.3)
-    
-    plt.tight_layout()
-    _save_plot(save_path)
-    plt.close()
+def plot_density(chains, param_name, save_path=None):
+    _plot_chain_components(chains, param_name, save_path, kind='density')
 
 
-def plot_autocorrelation(chain: np.ndarray, param_name: str, max_lag: int = 50,
-                        save_path: Optional[str] = None):
-    """
-    Autocorrelation plot (handles vectors).
-    
-    Args:
-        chain: Single chain (n_samples,) or (n_samples, D)
-        param_name: Parameter name
-        max_lag: Maximum lag
-        save_path: Save path
-    """
-    # Handle vectors
-    if chain.ndim > 1:
-        D = chain.shape[1]
-        fig, axes = plt.subplots(1, D, figsize=(8*D, 6))
-        if D == 1:
-            axes = [axes]
-        
-        for d in range(D):
-            ax = axes[d]
-            acf_values = []
-            for lag in range(min(max_lag + 1, len(chain))):
-                if lag == 0:
-                    acf_values.append(1.0)
-                elif len(chain[:, d]) > lag:
-                    acf = np.corrcoef(chain[:-lag, d], chain[lag:, d])[0, 1]
-                    acf_values.append(acf)
-            
-            ax.bar(range(len(acf_values)), acf_values, color='steelblue', alpha=0.7)
-            ax.axhline(0, color='black', linestyle='-', linewidth=0.8)
-            ax.axhline(1.96/np.sqrt(len(chain)), color='red', linestyle='--')
-            ax.axhline(-1.96/np.sqrt(len(chain)), color='red', linestyle='--')
-            
-            ax.set_xlabel('Lag', fontsize=14)
-            ax.set_ylabel('ACF', fontsize=14)
-            ax.set_title(f'{param_name}[{d+1}]', fontsize=14)
-            ax.grid(True, alpha=0.3)
-        
-        plt.suptitle(f'Autocorrelation: {param_name}', fontsize=16, fontweight='bold')
-        plt.tight_layout()
-        _save_plot(save_path)
-        plt.close()
-    else:
-        # Scalar
-        fig, ax = plt.subplots(figsize=(10, 6))
-        
-        acf_values = []
-        for lag in range(min(max_lag + 1, len(chain))):
-            if lag == 0:
-                acf_values.append(1.0)
-            elif len(chain) > lag:
-                acf = np.corrcoef(chain[:-lag], chain[lag:])[0, 1]
-                acf_values.append(acf)
-        
-        ax.bar(range(len(acf_values)), acf_values, color='steelblue', alpha=0.7)
-        ax.axhline(0, color='black', linestyle='-', linewidth=0.8)
-        ax.axhline(1.96/np.sqrt(len(chain)), color='red', linestyle='--', label='95% CI')
-        ax.axhline(-1.96/np.sqrt(len(chain)), color='red', linestyle='--')
-        
-        ax.set_xlabel('Lag', fontsize=14)
-        ax.set_ylabel('Autocorrelation', fontsize=14)
-        ax.set_title(f'Autocorrelation: {param_name}', fontsize=16, fontweight='bold')
-        ax.legend(fontsize=10)
-        ax.grid(True, alpha=0.3)
-        
-        plt.tight_layout()
-        _save_plot(save_path)
-        plt.close()
+def plot_histogram(chains, param_name, save_path=None):
+    _plot_chain_components(chains, param_name, save_path, kind='histogram')
+
+
+def plot_autocorrelation(chain, param_name, max_lag=50, save_path=None):
+    # Accept the legacy single-chain ndarray and the new list of chain arrays.
+    chains = chain if isinstance(chain, (list, tuple)) else [chain]
+    _plot_chain_components(chains, param_name, save_path, kind='acf', max_lag=max_lag)
 
 
 def plot_W_trace_multichain(chains_W: List[np.ndarray], save_path: Optional[str] = None):
@@ -394,7 +200,7 @@ def plot_W_trace_multichain(chains_W: List[np.ndarray], save_path: Optional[str]
     if n_plots == 1:
         axes = [axes]
     
-    colors = ['black', 'blue', 'red', 'green', 'purple']
+    colors = CHAIN_COLORS
     
     idx = 0
     for i in range(p):
@@ -441,7 +247,7 @@ def plot_W_projection_trace_multichain(chains_W: List[np.ndarray], save_path: Op
     if n_plots == 1:
         axes = [axes]
 
-    colors = ['black', 'blue', 'red', 'green', 'purple']
+    colors = CHAIN_COLORS
     chains_WWT = [np.einsum('nkd,nld->nkl', chain_W, chain_W) for chain_W in chains_W]
 
     idx = 0
@@ -522,6 +328,7 @@ def plot_actual_vs_predicted(
     ylabel="Predicted",
     ax=None,
     save_path: Optional[str] = None,
+    chain_id: int = 1,
 ):
     actual_y = np.asarray(actual_y).reshape(-1)
     predicted_y = np.asarray(predicted_y).reshape(-1)
@@ -545,10 +352,11 @@ def plot_actual_vs_predicted(
     if ax is None:
         _, ax = plt.subplots(1, 1)
 
-    ax.errorbar(actual_y, predicted_y, yerr=errors, fmt="o", alpha=0.2)
+    ax.errorbar(actual_y, predicted_y, yerr=errors, fmt="o", alpha=0.2,
+                color='blue')
 
     ax.set_title("Predicted vs. Actual (Training)")
-    ax.plot(bounds, bounds, "--")
+    ax.plot(bounds, bounds, "--", color='orange')
     ax.set_aspect(1.0)
     ax.set_xlim(bounds)
     ax.set_ylim(bounds)
@@ -556,12 +364,66 @@ def plot_actual_vs_predicted(
     ax.set_ylabel(ylabel)
 
     ax.grid(True)
+    if ax.get_legend() is not None:
+        ax.get_legend().remove()
     if title is not None:
         ax.set_title(title)
     plt.tight_layout()
-    _save_plot(save_path)
+    _save_plot(save_path, fig=ax.figure)
     if created_ax:
         plt.close()
+
+
+def plot_marginal_actual_vs_predicted(
+    actual_y, predictive_quantiles, *, title="GP-BDR",
+    save_stem=None, dpi=600, chain_id=None,
+):
+    """Figure-6-style plot of median and central 95% predictive intervals.
+
+    predictive_quantiles has columns (2.5%, 50%, 97.5%). This separate function
+    leaves the existing Gaussian-approximation plot unchanged.
+    """
+    actual = np.asarray(actual_y, dtype=float).reshape(-1)
+    quantiles = np.asarray(predictive_quantiles, dtype=float)
+    if not actual.size or quantiles.shape != (actual.size, 3):
+        raise ValueError("Expected one (2.5%, 50%, 97.5%) quantile row per test observation.")
+    if not np.isfinite(actual).all() or not np.isfinite(quantiles).all():
+        raise ValueError("Actual values and predictive quantiles must be finite.")
+    if np.any(np.diff(quantiles, axis=1) < 0):
+        raise ValueError("Predictive quantiles must be ordered within each observation.")
+    lower, median, upper = quantiles.T
+    limits = [min(actual.min(), lower.min()), max(actual.max(), upper.max())]
+    span = limits[1] - limits[0]
+    padding = 0.05 * span if span > 0 else max(0.05 * abs(limits[0]), 0.5)
+    limits = [limits[0] - padding, limits[1] + padding]
+    style = {"font.family": "serif", "font.size": FONT_SIZE,
+             "axes.labelsize": FONT_SIZE, "pdf.fonttype": 42, "ps.fonttype": 42}
+    # A standalone Agg canvas works in batch jobs without changing the backend
+    # or current figure used by the existing Gaussian-approximation plots.
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    with plt.rc_context(style):
+        fig = Figure(figsize=(10, 9))
+        FigureCanvasAgg(fig)
+        ax = fig.subplots()
+        try:
+            ax.errorbar(
+                actual, median, yerr=np.vstack((median - lower, upper - median)),
+                fmt="o", markersize=4.5,
+                color='blue',
+                elinewidth=0.85, capsize=2, capthick=0.85, alpha=0.85,
+                zorder=2,
+            )
+            ax.plot(limits, limits, "--", color='orange', linewidth=1, zorder=1)
+            ax.set(xlabel="Actual", ylabel="Predicted",
+                   xlim=limits, ylim=limits)
+            ax.set_aspect("equal", adjustable="box")
+            ax.grid(True, color="0.9", linewidth=0.5)
+            ax.set_axisbelow(True)
+            save_figure(fig, save_stem, dpi=dpi)
+        finally:
+            fig.clear()
 
 
 def plot_convergence_diagnostics(r_hats: dict, hw_results: dict, save_path: Optional[str] = None):
@@ -887,7 +749,7 @@ def plot_grouped_boxplot_by_dimension(
     plt.close(fig)
 
 
-def plot_metrics_boxplot(metrics_chains: List[dict], save_path: Optional[str] = None):
+def plot_metrics_boxplot(metrics_chains: List[dict], save_path: Optional[str] = None, *, tc_seconds=None):
     """
     Boxplot of performance metrics across chains.
     
@@ -909,6 +771,9 @@ def plot_metrics_boxplot(metrics_chains: List[dict], save_path: Optional[str] = 
     ]
     data = []
     labels = []
+    if tc_seconds is not None and len(tc_seconds):
+        data.append(np.asarray(tc_seconds,dtype=float))
+        labels.append('TC(sec)')
     
     for metric_lower, metric_upper in metric_names:
         metric_key = None
