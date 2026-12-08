@@ -1,4 +1,4 @@
-# Quickstart
+# A Fully Bayesian Framework for Built-in Input Dimension Reduction for Gaussian Process Modeling
 
 Activate your Python/Conda environment and open a terminal in the directory containing `bdr_settings.py`.
 

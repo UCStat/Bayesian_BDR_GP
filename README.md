@@ -1,4 +1,4 @@
-# Bayesian BDR GP
+# A Fully Bayesian Framework for Built-in Input Dimension Reduction for Gaussian Process Modeling
 
 Run GP-BDR and two-/three-layer DGP-BDR models for simulation studies and application data.
 Choose the data, model, sampling settings, and saved reports in **[bdr_settings.py](bdr_settings.py)**.
