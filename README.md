@@ -125,6 +125,7 @@ Parallel execution runs independent model combinations in separate processes. Fo
 
 
 
+
 ## Results
 
 `simulation_outputs/` and `application_outputs/` are created only when experiments run.
@@ -200,7 +201,9 @@ Each complete comparison saves a separate plot for each layer and a grouped plot
 | [Metrics and Plots](<Metrics and Plots/README.md>) | Predictive approaches, metric/prediction files, parameter diagnostics, timing labels, and R/coda settings. |
 | [Core](Core/README.md) | Shared helper files, preprocessing switches, and storage responsibilities. |
 
+
 ## Citation
+
 
 ```bibtex
 @article{gyamfi2026bdr,

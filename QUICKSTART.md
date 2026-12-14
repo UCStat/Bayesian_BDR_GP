@@ -41,7 +41,9 @@ python3 "Metrics and Plots/results_plot.py" --case case1a --training-size 280 --
 
 See [README.md](README.md) for all kernel/variant choices, initial values, plotting controls, and output filenames.
 
+
 ## Citation
+
 
 ```bibtex
 @article{gyamfi2026bdr,
