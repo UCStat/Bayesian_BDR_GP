@@ -1279,7 +1279,7 @@ def sample_M(W: np.ndarray, Lambda: np.ndarray, V: np.ndarray, p: int,
         prior_M = np.zeros((p, W.shape[1]))  # Default: zeros(p, D)
     
     # For D=1: Lambda is (1,) or scalar, W is (p, 1)
-    # M_param = W @ Lambda + prior_M
+    
     # Handle Lambda: if it's (1,), extract scalar; if it's already scalar, use it
     if isinstance(Lambda, np.ndarray):
         if Lambda.ndim == 1 and len(Lambda) == 1:

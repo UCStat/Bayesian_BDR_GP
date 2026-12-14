@@ -1285,7 +1285,7 @@ def sample_M(W: np.ndarray, Lambda: np.ndarray, V: np.ndarray, p: int,
         prior_M = np.zeros((p, W.shape[1]))  # Default: zeros(p, D)
     
     # For D>1: Lambda is (D,) or (D, D), W is (p, D)
-    # M_param = W @ Lambda @ V + prior_M
+    
     if Lambda.ndim == 1:
         Lambda_diag = np.diag(Lambda)
     else:
