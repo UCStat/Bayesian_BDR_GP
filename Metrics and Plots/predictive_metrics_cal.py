@@ -1,8 +1,7 @@
-"""Gaussian-mixture evaluation and full latent-layer predictive simulation.
+"""Shared GP prediction with latent conditional-mean mappings and mixture metrics.
 
 Kernel definitions match the repository's sampled GP models, including the
 distinct isotropic-SE (theta) and separable-SE (theta squared) conventions.
-No sampler, existing prediction function, or saved result is changed.
 """
 from __future__ import annotations
 
@@ -109,7 +108,13 @@ def _at(samples, index, names, *, dimension=None, default=None):
     return result
 
 
-def _latent_prediction(samples, index, name, train_inputs, test_inputs, kernel, jitter, rng):
+def _latent_prediction(samples, index, name, train_inputs, test_inputs, kernel, jitter):
+    """Condition each latent GP and pass its test mean to the next layer.
+
+    conditional_gp computes both moments. The conditional-mean approximation
+    uses the mean as the next layer's input; it does not sample test latents
+    or add their covariance directly to the response covariance.
+    """
     train_latent = np.asarray(samples[name][index], dtype=float)
     if train_latent.ndim == 1:
         train_latent = train_latent[:, None]
@@ -121,10 +126,10 @@ def _latent_prediction(samples, index, name, train_inputs, test_inputs, kernel, 
     predicted = np.empty((len(test_inputs), dimension))
     for column in range(dimension):
         input_column = column if train_inputs.shape[1] > 1 else 0
-        mean, covariance = conditional_gp(
+        mean, _covariance = conditional_gp(
             train_inputs[:, [input_column]], train_latent[:, column],
             test_inputs[:, [input_column]], theta[column], g[column], tau2[column], kernel, jitter)
-        predicted[:, column] = mean + _matmul(covariance_factor(covariance), rng.standard_normal(len(mean)))
+        predicted[:, column] = mean
     return train_latent, predicted
 
 
@@ -139,13 +144,14 @@ class PredictiveComponents:
 
 
 def generate_components(samples, data, *, layer, kernel, jitter, seed=42,
-                        latent_draws=1, response_draws=1, max_draws=None, progress=None,
+                        response_draws=1, max_draws=None, progress=None,
                         timings=None):
-    """Integrate posterior parameters AND test latent variables by simulation.
+    """Predict once per posterior state using latent conditional-mean mappings.
 
     Latent GP columns follow the fitted model's coordinatewise hierarchy.
-    Each latent vector is drawn jointly over test locations; outer response
-    draws are also joint, so the full-mixture moment score preserves dependence.
+    For DGPs, test Q/R conditional means feed the next layer. The outer response
+    GP supplies a mean and full covariance shared by all metric approaches.
+    Joint response draws support the replicate metrics and empirical CRPS.
     If supplied, timings separates conditional prediction from the additional
     response sampling and component joint densities used by the other reports.
     """
@@ -158,16 +164,15 @@ def generate_components(samples, data, *, layer, kernel, jitter, seed=42,
     indices = np.arange(retained)
     if max_draws is not None and max_draws < retained:
         indices = np.linspace(0, retained - 1, max_draws, dtype=int)
-    if not len(indices) or latent_draws < 1 or response_draws < 1 or layer not in (1, 2, 3):
+    if not len(indices) or response_draws < 1 or layer not in (1, 2, 3):
         raise ValueError("Prediction requires retained draws, positive sampling counts and layer 1, 2 or 3.")
-    latent_draws = latent_draws if layer > 1 else 1
-    count, size = len(indices) * latent_draws, len(data["y_test"])
+    count, size = len(indices), len(data["y_test"])
     means, variances = np.empty((count, size)), np.empty((count, size))
     average_covariance = np.zeros((size, size))
     joint_log_densities = np.empty(count)
     response_samples = np.empty((count * response_draws, size))
-    streams = np.random.SeedSequence(seed).spawn(2)
-    latent_rng, response_rng = (np.random.default_rng(stream) for stream in streams)
+    # Preserve the existing response stream for one-layer GP reproducibility.
+    response_rng = np.random.default_rng(np.random.SeedSequence(seed).spawn(2)[1])
     fixed_projection = None
     if "W" not in samples:
         if "W_fixed" in samples:
@@ -198,39 +203,38 @@ def generate_components(samples, data, *, layer, kernel, jitter, seed=42,
             theta = theta[:1]
         g = float(_at(samples, index, ("g_y", "g"))[0])
         tau2 = float(_at(samples, index, ("tau2_y", "tau2"))[0])
-        for _ in range(latent_draws):
-            train_inputs, test_inputs = projected_train, projected_test
-            if layer == 3:
-                train_inputs, test_inputs = _latent_prediction(
-                    samples, index, "R", train_inputs, test_inputs, kernel, jitter, latent_rng)
-            if layer >= 2:
-                train_inputs, test_inputs = _latent_prediction(
-                    samples, index, "Q", train_inputs, test_inputs, kernel, jitter, latent_rng)
-            mean, covariance = conditional_gp(
-                train_inputs, data["y_train"], test_inputs, theta, g, tau2, kernel, jitter)
-            mean = mean * data["y_scale"] + data["y_mean"]
-            covariance *= data["y_scale"] ** 2
-            means[cursor], variances[cursor] = mean, np.diag(covariance)
-            if np.any(variances[cursor] <= 0):
-                raise ValueError(f"Nonpositive response predictive variance at retained draw {index}.")
-            average_covariance += covariance / count
-            # These operations are unnecessary for the moment-matched Gaussian.
-            additional_started = time.perf_counter()
-            factor = covariance_factor(covariance)
-            # A full joint density is kept separately from the pointwise score.
-            try:
-                triangular = cholesky(covariance, lower=True, check_finite=False)
-                residual = solve_triangular(triangular, data["y_test"] - mean,
-                                            lower=True, check_finite=False)
-                joint_log_densities[cursor] = -.5 * (size * np.log(2 * np.pi)
-                    + 2 * np.log(np.diag(triangular)).sum() + residual @ residual)
-            except np.linalg.LinAlgError:
-                joint_log_densities[cursor] = np.nan
-            start = cursor * response_draws
-            response_samples[start:start + response_draws] = (
-                mean + _matmul(response_rng.standard_normal((response_draws, size)), factor.T))
-            additional_seconds += time.perf_counter() - additional_started
-            cursor += 1
+        train_inputs, test_inputs = projected_train, projected_test
+        if layer == 3:
+            train_inputs, test_inputs = _latent_prediction(
+                samples, index, "R", train_inputs, test_inputs, kernel, jitter)
+        if layer >= 2:
+            train_inputs, test_inputs = _latent_prediction(
+                samples, index, "Q", train_inputs, test_inputs, kernel, jitter)
+        mean, covariance = conditional_gp(
+            train_inputs, data["y_train"], test_inputs, theta, g, tau2, kernel, jitter)
+        mean = mean * data["y_scale"] + data["y_mean"]
+        covariance *= data["y_scale"] ** 2
+        means[cursor], variances[cursor] = mean, np.diag(covariance)
+        if np.any(variances[cursor] <= 0):
+            raise ValueError(f"Nonpositive response predictive variance at retained draw {index}.")
+        average_covariance += covariance / count
+        # These operations are unnecessary for the moment-matched Gaussian.
+        additional_started = time.perf_counter()
+        factor = covariance_factor(covariance)
+        # A full joint density is kept separately from the pointwise score.
+        try:
+            triangular = cholesky(covariance, lower=True, check_finite=False)
+            residual = solve_triangular(triangular, data["y_test"] - mean,
+                                        lower=True, check_finite=False)
+            joint_log_densities[cursor] = -.5 * (size * np.log(2 * np.pi)
+                + 2 * np.log(np.diag(triangular)).sum() + residual @ residual)
+        except np.linalg.LinAlgError:
+            joint_log_densities[cursor] = np.nan
+        start = cursor * response_draws
+        response_samples[start:start + response_draws] = (
+            mean + _matmul(response_rng.standard_normal((response_draws, size)), factor.T))
+        additional_seconds += time.perf_counter() - additional_started
+        cursor += 1
         if progress and (position == 0 or (position + 1) % 100 == 0 or position + 1 == len(indices)):
             progress(position + 1, len(indices))
     if timings is not None:

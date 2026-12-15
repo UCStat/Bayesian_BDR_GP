@@ -100,10 +100,9 @@ def matrix_initial_values(*, p, D, seed, run_mode="simulation", data_dim=None, t
 
     F ~ iid N(0,1), F = U diag(s) Vt. The sampler stores V=Vt.T.
     Flattened prior draws are reshaped to the required concentration matrices.
-    Simulation matching dimensions start W at truth (polar-correcting small
-    rounding errors in the stored generator matrices); all other W starts use
-    rstiefel::rmf.matrix(U diag(s) Vt). Experimental/application data always
-    use that draw for every D and layer; no W_true is needed or consulted.
+    Every simulation/application dimension and layer starts W with a random
+    rstiefel::rmf.matrix(U diag(s) Vt) draw. Run metadata and true_W are accepted
+    for caller compatibility; they do not affect automatic initialization.
     """
     import sys
     sampler_dir = str(REPO_ROOT / "Parameter Sampler")
@@ -118,24 +117,7 @@ def matrix_initial_values(*, p, D, seed, run_mode="simulation", data_dim=None, t
     M_init = U[:,:D]
     Lambda_init = np.diag(Ll)
     V_init = Vt.T
-    match = run_mode=="simulation" and data_dim==D and true_W is not None
-    if match:
-        W_init = np.asarray(true_W,dtype=float)
-        if D==1 and W_init.shape==(p,):
-            W_init = W_init[:,None]
-        if W_init.shape!=(p,D):
-            raise ValueError(f'W_true must have shape ({p},{D}).')
-        W_init = W_init.copy()
-        if not np.isfinite(W_init).all():
-            raise ValueError('W_true must be finite.')
-        gram = W_init.T@W_init
-        if not np.allclose(gram,np.eye(D),atol=1e-7,rtol=1e-7):
-            if np.max(np.abs(gram-np.eye(D)))>1e-3:
-                raise ValueError('W_true must have orthonormal columns; only small rounding errors are corrected.')
-            U_true, _, Vt_true = np.linalg.svd(W_init,full_matrices=False)
-            W_init = U_true@Vt_true  # Nearest Stiefel point; same column space.
-    else:
-        W_init = rmf_matrix_rstiefel((M_init@Lambda_init)@Vt,seed=int(rng.randint(2147483647)))
+    W_init = rmf_matrix_rstiefel((M_init@Lambda_init)@Vt,seed=int(rng.randint(2147483647)))
     prior_M = rmf_matrix_rstiefel(M_init.reshape(-1,1),seed=int(rng.randint(2147483647))).reshape(p,D)
     prior_V = rmf_matrix_rstiefel(V_init.reshape(-1,1),seed=int(rng.randint(2147483647))).reshape(D,D)
     return dict(M_init=M_init,Lambda_init=Lambda_init,V_init=V_init,W_init=W_init,
@@ -161,12 +143,9 @@ def initialization_description(*, run_mode, data_dim, D, layer, variant):
     return {
         'matrix_rule':'F_ij iid N(0,1); U,s,Vt=svd(F); M=U[:,:D]; Lambda=diag(s); V=Vt.T' if full else 'not used by this variant',
         'prior_rule':'rstiefel::rmf.matrix(flattened M/V column), reshaped to (p,D)/(D,D)' if full else 'not used by this variant',
-        'W_rule':(('rstiefel::rmf.matrix(M Lambda V.T); no W_true used' if run_mode=='application' else
-                   'W_true when simulation data_D==posterior_D; otherwise rstiefel::rmf.matrix(M Lambda V.T)') if full else
+        'W_rule':('rstiefel::rmf.matrix(M Lambda V.T); random start for every dimension/layer' if full else
                   'fixed W_true' if variant=='W_Known' else 'selected input columns'),
-        'W_default_source':('W_true' if run_mode=='simulation' and data_dim==D else 'rstiefel::rmf.matrix') if full else None,
-        'rounded_truth_rule':('keep orthonormal W_true exactly; polar-correct Gram rounding error <=1e-3 for HMC; generated data unchanged'
-                              if run_mode=='simulation' and full else None),
+        'W_default_source':'rstiefel::rmf.matrix' if full else None,
         'latent_rule':'Q/R rows independently N_D(0,I), drawn separately per chain and latent matrix; n=n_train',
         'explicit_profile_overrides':overrides,
     }
@@ -264,7 +243,7 @@ CONTINUE_ON_ERROR = False
 VERBOSE = False
 
 # All three performance reports and parameter diagnostics are enabled by default.
-# TC(mins): all-chain sampling + Gaussian approximation metrics/reports + parameter diagnostics.
+# TC(mins): each chain's sampling runtime; postprocessing has separate timers.
 # Additional mixture/replicate processing and prediction plots have separate timers.
 PERFORMANCE_INTERVAL = 0.95
 MIXTURE_POINT_PREDICTION = "median"

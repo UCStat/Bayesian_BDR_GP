@@ -107,7 +107,7 @@ Here, `BURN_IN` counts thinned states to discard. For example, 2,000 iterations,
 - **Lambda:** coordinate-wise slice sampling is automatic. Set its width and limits with `LAMBDA_SLICE_WIDTH`, `LAMBDA_SLICE_MAX_STEPS_OUT`, and `LAMBDA_SLICE_MAX_SHRINK`. See [lambda_slice_sampling.py](<Parameter Sampler/lambda_slice_sampling.py>) for the implementation.
 - **M and V:** set `MV_SAMPLER` to `"rstiefel"` for the R backend or `"python"` for the Python implementation.
 - **Latent layers:** Q and R use elliptical slice sampling. `SAMPLE_TAU2_Q`, `SAMPLE_G_Q`, and the corresponding R switches control latent variance/nugget updates. Setting a switch to `False` fixes that parameter at its corresponding `_INIT` value.
-- **Initial values and priors:** edit the scalar starts, prior parameters, and `INITIAL_VALUES_BY_MODEL` profiles. Profiles are keyed by `(layer, D)`; `None` entries use automatic initialization.
+- **Initial values and priors:** edit the scalar starts, prior parameters, and `INITIAL_VALUES_BY_MODEL` profiles. Profiles are keyed by `(layer, D)`; `None` entries use automatic initialization. Full-model automatic W starts are random matrix-Langevin draws for every dimension and layer in both simulation and application runs.
 - **Standardization:** `STANDARDIZE_X` and `STANDARDIZE_Y` independently enable training-set standardization. Predictions and response metrics are reported in the original response units.
 
 See the [parameter guide](<Parameter Sampler/README.md>) for accepted tuning values, initial matrix shapes, and the active sampler files. The [Gibbs guide](<Gibbs Sampling/README.md>) shows how to fix latent variances/nuggets while continuing Q/R updates.
@@ -150,6 +150,8 @@ The separate folders above hold generated results; the source implementations fo
 | `Gauss_Approx_Performance_Metrics` | Gaussian approximation using posterior-averaged means and total predictive covariance. |
 | `Metrics_Cal` | Combines retained conditional predictive distributions as a predictive mixture. |
 | `Metric_replicate` | Draw-level metrics, with CP and ALCI calculated from pooled predictive-response intervals. |
+
+For DGP predictions, latent conditional means feed the next GP layer at each retained draw. All three metric approaches share the resulting outer response means and covariances; the Gaussian approximation combines these across draws.
 
 Metric folders contain `metrics_values.pkl`, a `table/` folder with CSV/PDF values, and a `plot/` folder. Batch tables compare models separately for each chain and method. Prediction figures and their saved values are in `Results_Prediction_plots/`.
 `PERFORMANCE_INTERVAL` sets the interval level, for example `0.95`. `MIXTURE_POINT_PREDICTION` accepts `"median"` or `"mean"`. See the [metric guide](<Metrics and Plots/README.md>) for each method's aggregation and exact saved filenames.

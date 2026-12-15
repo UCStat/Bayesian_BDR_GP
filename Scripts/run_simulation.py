@@ -651,6 +651,8 @@ def summarize_results(
 # Write the top-level CSV that compares all requested data-case/data-D/posterior-D/layer/variant runs.
 def write_aggregate_csv(path: Path, rows: Iterable[Mapping[str, Any]]) -> None:
     """Write the top-level CSV that compares data-case/data-D/posterior-D/layer/variant runs."""
+    rows = list(rows)
+    chain_count = max((len(row.get('tc_minutes_per_chain') or []) for row in rows), default=0)
     fieldnames = [
         "data_case",
         "data_dim",
@@ -663,6 +665,7 @@ def write_aggregate_csv(path: Path, rows: Iterable[Mapping[str, Any]]) -> None:
         "rstiefel_rscol",
         "status",
         "tc_minutes",
+        *(f"tc_minutes_chain{i}" for i in range(1,chain_count+1)),
         "rmspe_mean",
         "nsme_mean",
         "crps_mean",
@@ -680,7 +683,9 @@ def write_aggregate_csv(path: Path, rows: Iterable[Mapping[str, Any]]) -> None:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         for row in rows:
-            writer.writerow({key: row.get(key, "") for key in fieldnames})
+            values = dict(row)
+            values.update({f'tc_minutes_chain{i}':value for i,value in enumerate(row.get('tc_minutes_per_chain') or [],1)})
+            writer.writerow({key: values.get(key, "") for key in fieldnames})
 
 
 # Convert one run summary into the normalized row format used in simulation_summary.csv.
@@ -954,7 +959,7 @@ def run_one(
             f"from the data_dim={data_dim} generator."
         )
 
-    # Full models use the settings-based factors/truth rule. Variants skip
+    # Full models use settings-based SVD/matrix-Langevin draws. Variants skip
     # unused matrix draws and share the per-chain Normal Q/R initialization.
     init_values = build_initial_values(
         posterior_D=posterior_D, p=p, seed=args.seed, n_train=int(data["n_train"]), layer=layer,

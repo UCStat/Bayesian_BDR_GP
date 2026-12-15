@@ -20,13 +20,10 @@ from performance_reporting import metric_rows, save_table, metric_plots
 from parameter_reports import write_parameter_reports
 from prediction_plots import write_prediction_plots
 from release_io import save_pickle, save_json
-from sampling_timing import parameter_update_total
+from sampling_timing import sampling_time_summary
 from run_artifacts import PlotNames
 
 METHODS=('Gauss_Approx_Performance_Metrics','Metric_replicate','Metrics_Cal')
-TC_STAGES=('conditional_prediction_seconds','training_criterion_seconds',
-           'gaussian_metrics_seconds','gaussian_reports_seconds',
-           'parameter_plots_and_diagnostics_seconds')
 
 
 @contextmanager
@@ -83,7 +80,7 @@ def finish_model(results, data, config, folder, *, args, model_started):
         print(f'  Predictive metrics: Chain {number}',flush=True)
         component_times={}
         components=generate_components(samples,data,layer=layer,kernel=kernel,jitter=jitter,
-            seed=int(stream.generate_state(1)[0]),latent_draws=1,response_draws=1,timings=component_times)
+            seed=int(stream.generate_state(1)[0]),response_draws=1,timings=component_times)
         predictive_times.append({'chain':number,**component_times})
         for name,duration in component_times.items():stages[name]=stages.get(name,0.)+duration
         with timed_stage(stages,'training_criterion_seconds'):
@@ -113,22 +110,20 @@ def finish_model(results, data, config, folder, *, args, model_started):
         write_parameter_reports(results,config,folder/'Parameters Plots and Summaries',
             plots=not args.no_plots,tables=getattr(settings,'SAVE_DIAGNOSTIC_TABLES',True),names=names)
 
-    # One model TC covers every chain, all sampling iterations, the Gaussian
-    # approximation, and parameter diagnostics. Other predictive reports remain
-    # available, but their additional work is timed separately and excluded.
-    sampling_seconds=float(np.sum(results['computation_times']))
-    tc_seconds=sampling_seconds+sum(stages[name] for name in TC_STAGES)
-    totals=[float(np.nansum(parameter_update_total(timing['iterations']))) for timing in results['chains_timing']]
-    runtime={'tc_minutes':tc_seconds/60.,'tc_seconds':tc_seconds,'tc_minutes_per_chain':None,
-             'parameter_sampling_seconds_per_chain':totals,'parameter_sampling_wall_seconds':sampling_seconds,
+    # Chain TC is its own sampling wall runtime. Postprocessing has separate
+    # timers and is excluded from every chain's TC column.
+    sampling = sampling_time_summary(results)
+    if sampling['tc_minutes_per_chain'] is None:
+        raise ValueError('Per-chain sampling runtimes are required for TC reports.')
+    runtime={**sampling,'parameter_sampling_wall_seconds':sampling['tc_seconds'],
              'chain_sampling_wall_seconds':results['computation_times'],'stage_seconds':stages,
              'predictive_seconds_per_chain':predictive_times,
-             'tc_included_stages':list(TC_STAGES),
-             'tc_scope':'sum of sampling wall time across all chains including burn-in, conditional and latent predictions, training criterion, Gaussian approximation metrics and reports, and parameter plots and diagnostics; additional mixture/replicate processing, prediction plots, shared artifact storage, setup and final timing-value stamping excluded',
+             'tc_included_stages':[],
              'timing_unit':'seconds','timing_plot_scope':'retained parameter updates; Overall time sums individual updates in each retained iteration'}
     rows={}
     for name in METHODS:
-        for record in records[name]:record['metrics']['TC(mins)']=runtime['tc_minutes']
+        for record in records[name]:
+            record['metrics']['TC(mins)']=runtime['tc_minutes_per_chain'][record['chain']-1]
         rows[name]=metric_rows(model,records[name])
         stage_name={'Gauss_Approx_Performance_Metrics':'final_timing_stamping_seconds',
                     'Metric_replicate':'replicate_reports_seconds','Metrics_Cal':'mixture_reports_seconds'}[name]
@@ -141,7 +136,7 @@ def finish_model(results, data, config, folder, *, args, model_started):
         prediction_folder=folder/'Results_Prediction_plots'
         save_pickle(prediction_folder/'plot_values.pkl',points)
         write_prediction_plots(prediction_folder/'plot',points,enabled=not args.no_plots)
-    runtime['tc_excluded_stages']=[name for name in stages if name not in TC_STAGES]
+    runtime['tc_excluded_stages']=list(stages)
     runtime['model_elapsed_seconds']=time.perf_counter()-model_started
     save_json(folder/'time'/'runtime.json',runtime)
     save_pickle(folder/'time'/'runtime.pkl',runtime)
@@ -158,13 +153,16 @@ def finish_model(results, data, config, folder, *, args, model_started):
     save_json(folder/'manifest.json',{'model':folder.name,'reports':results['report_folders'],
         'parameter_files':parameter_files, 'timing_files':timing_files,
         'predictive_components':'predictive/components_chainN.pkl' if getattr(settings,'SAVE_PREDICTIVE_COMPONENTS',True) else None,
+        'latent_mapping':'conditional_mean',
         'prediction_plot_values':'Results_Prediction_plots/plot_values.pkl',
         'bic_convention':'posterior log training likelihood minus k*log(n_train)/2; higher is better',
         'interval_probability':probability,
         'mixture_point_prediction':getattr(settings,'MIXTURE_POINT_PREDICTION','median'),
         'replicate_table_summary':'median across retained draw-level metric values; CP and ALCI from pooled response intervals',
-        'tc_minutes':runtime['tc_minutes'],'postprocessing_complete':True})
-    print(f'  Complete: {folder.name}; TC={runtime["tc_minutes"]:.3f} mins',flush=True)
+        'tc_minutes':runtime['tc_minutes'], 'tc_minutes_per_chain':runtime['tc_minutes_per_chain'],
+        'tc_value_source':runtime['tc_value_source'],'postprocessing_complete':True})
+    chain_times=', '.join(f'Chain {i}: {minutes:.3f}' for i,minutes in enumerate(runtime['tc_minutes_per_chain'],1))
+    print(f'  Complete: {folder.name}; sampling TC(mins): {chain_times}',flush=True)
 
 
 def write_batch_reports(rows, folder, *, write_pdf=True):

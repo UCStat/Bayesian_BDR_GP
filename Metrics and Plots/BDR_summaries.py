@@ -758,8 +758,8 @@ def compact_model_label_for_run(row: Mapping[str, Any]) -> str:
 def build_chain_metric_rows(model: Mapping[str, Any], results: Mapping[str, Any]) -> List[Dict[str, Any]]:
     """Use each chain's saved scalar metrics and its own total sampling cost.
 
-    These values have the same definition as the average-across-chains table.
-    They are not medians or means of the per-draw metric arrays used in boxes.
+    TC uses that chain's recorded sampling wall runtime when available.
+    Statistical metrics are the saved scalar metrics for that chain.
     """
     metadata = {key: model.get(key, "") for key in (
         "data_case", "data_dim", "application", "target", "posterior_D", "D",

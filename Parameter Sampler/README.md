@@ -51,4 +51,4 @@ For model-specific starts, edit `INITIAL_VALUES_BY_MODEL[(layer, D)]`. A `None` 
 | `Q_init` | `(n_train, D)`, for layers 2/3. |
 | `R_init` | `(n_train, D)`, for layer 3. |
 
-Automatic matrix starts use an SVD and rstiefel draws. Matching-dimension simulations initialize W from the stored truth; application and mismatched-dimension models use a matrix draw. Automatic Q/R starts are independent standard Normal arrays for each chain.
+Automatic matrix starts use an SVD and rstiefel draws. Automatic Q/R starts are independent standard Normal arrays for each chain.

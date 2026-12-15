@@ -15,13 +15,4 @@ These modules are used by the experiment runners. Set their user-facing options 
 | `run_artifacts.py`, `results_formatting.py` | Run names, paths, and numeric formatting. | Model folders and report filenames. |
 | `release_pipeline.py` | Predictions, all three metric approaches, and parameter diagnostics. | Report folders inside each completed model run. |
 
-For example, these independent switches standardize X while keeping Y in its supplied units:
-
-```python
-STANDARDIZE_X = True
-STANDARDIZE_Y = False
-```
-
-Both switches accept `True` or `False`. Scaling statistics come from the training set; predictions are restored to the original response units when Y is standardized.
-
 Start experiments from the project root with `python3 Run_Example/run_one_case.py`. See the [main guide](../README.md) for complete mode and model choices.

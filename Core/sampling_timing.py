@@ -78,11 +78,11 @@ def sampling_iteration_minutes(results):
 
 
 def sampling_time_summary(results):
-    """Mean per-chain total parameter-update time, using all raw iterations.
+    """Each chain's sampling runtime in minutes, including all iterations.
 
-    Includes burn-in and thinned-out iterations, and counts each measured
-    update once. Predictions and plotting are outside this sampling timer.
-    Missing chain timings produce an unknown TC, rather than a partial cost.
+    Prefer the recorded sampling wall runtimes. Legacy results without these
+    runtimes can use summed parameter-update durations. The scalar tc_minutes
+    is the model sampling total; chain tables use tc_minutes_per_chain.
     """
     timings = results.get('chains_timing',[])
     totals = []
@@ -94,11 +94,26 @@ def sampling_time_summary(results):
         seconds = parameter_update_total(data)
         totals.append(float(np.sum(seconds)) if seconds.size and np.isfinite(seconds).all() else None)
     expected = len(results.get('chains_samples',results.get('chains_metrics',timings)))
-    complete = bool(totals) and len(totals)==expected and all(value is not None for value in totals)
+    wall_times = results.get('computation_times')
+    if wall_times is not None and np.asarray(wall_times).size:
+        wall_times = np.asarray(wall_times,dtype=float)
+        if wall_times.ndim != 1 or not np.isfinite(wall_times).all() or np.any(wall_times < 0):
+            raise ValueError('computation_times must contain finite nonnegative sampling runtimes.')
+        if expected and len(wall_times) != expected:
+            raise ValueError('computation_times must contain one sampling runtime per chain.')
+        chain_seconds = wall_times.tolist()
+        source = 'chain_sampling_wall_seconds'
+    else:
+        complete = bool(totals) and len(totals)==expected and all(value is not None for value in totals)
+        chain_seconds = totals if complete else None
+        source = 'summed_parameter_update_seconds' if complete else 'unavailable'
     return {'parameter_sampling_seconds_per_chain':totals,
-            'tc_minutes_per_chain':[value/60. for value in totals] if complete else None,
-            'tc_minutes':float(np.mean(totals)/60.) if complete else None,
-            'tc_scope':'mean across chains of summed parameter-update seconds over all iterations, including burn-in, divided by 60'}
+            'tc_seconds_per_chain':chain_seconds,
+            'tc_minutes_per_chain':[value/60. for value in chain_seconds] if chain_seconds is not None else None,
+            'tc_seconds':float(np.sum(chain_seconds)) if chain_seconds is not None else None,
+            'tc_minutes':float(np.sum(chain_seconds)/60.) if chain_seconds is not None else None,
+            'tc_value_source':source,
+            'tc_scope':"each chain table reports that chain's sampling runtime over all iterations, including burn-in, divided by 60; model-level tc_minutes sums chain runtimes; prediction, metrics, plotting and diagnostics are recorded separately"}
 
 
 class SamplerTiming:

@@ -738,6 +738,8 @@ def aggregate_row(summary: Mapping[str, Any], status: str, error: str = "") -> D
 # Write the top-level CSV that compares all requested application runs.
 def write_application_csv(path: Path, rows: Iterable[Mapping[str, Any]]) -> None:
     """Write application_summary.csv with one row per run."""
+    rows = list(rows)
+    chain_count = max((len(row.get('tc_minutes_per_chain') or []) for row in rows), default=0)
     fieldnames = [
         "application",
         "target",
@@ -754,6 +756,7 @@ def write_application_csv(path: Path, rows: Iterable[Mapping[str, Any]]) -> None
         "n_test",
         "p",
         "tc_minutes",
+        *(f"tc_minutes_chain{i}" for i in range(1,chain_count+1)),
         "rmspe_mean",
         "nsme_mean",
         "crps_mean",
@@ -771,7 +774,9 @@ def write_application_csv(path: Path, rows: Iterable[Mapping[str, Any]]) -> None
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         for row in rows:
-            writer.writerow({key: row.get(key, "") for key in fieldnames})
+            values = dict(row)
+            values.update({f'tc_minutes_chain{i}':value for i,value in enumerate(row.get('tc_minutes_per_chain') or [],1)})
+            writer.writerow({key: values.get(key, "") for key in fieldnames})
 
 
 # Execute one complete application run: split data, initialize, sample, summarize, and plot.
